@@ -28,10 +28,12 @@ aur recording ke **dauran hi** awaaz se traffic, horn, fan ka noise AI se saaf k
 - **Editor (save se pehle):** recording rukte hi editor khulta hai
   - **Speed:** 0.5× se 3× tak (awaaz ki pitch theek rehti hai, "chipmunk" awaaz nahi banti)
   - **Cut:** jahan se kaatna ho wahan "✂ Cut here", phir us hisse par click kar ke "🗑 Remove part" – woh hissa video se nikal jata hai. Undo / Reset bhi hai
+  - Timeline par upar tasveerein aur neeche **awaaz ki lehrein (waveform)**: hara = bol rahe hain, grey = khamoshi – is se nazar aata hai ke kahan nahi bole aur kya kaatna hai
+  - **⛶ Full screen** button (ya `F` / video par double-click) se editor poori screen par – video bari, timeline bhi saath
   - Preview mein kata hua hissa skip hota hai aur chuni hui speed par chalta hai, taa ke save se pehle dekh lein
   - "Save edited video" se nayi file banti hai (export mein taqreeban utna waqt lagta hai jitni lambi final video hai – tab khula rakhein)
   - "Not saved yet" list mein har recording par "✂ Edit" button bhi hai. Editor nahi chahiye to Save section mein "After recording: Save right away" chun lein
-  - Keys: Space play/pause, S cut, Delete remove, Ctrl+Z undo, ← → aage/peeche
+  - Keys: Space play/pause, S cut, Delete remove, Ctrl+Z undo, ← → aage/peeche, F full screen
 - **Safe:** recording seedha disk par likhi jaati hai (RAM nahi bharti, lambi recordings theek). Agar save cancel ho jaye ya tab band ho jaye, recording "Recordings not saved yet" list mein mehfooz rehti hai.
 
 ## Install (Developer mode)

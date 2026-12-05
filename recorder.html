@@ -148,14 +148,16 @@
         <button id="edUndo" class="ghost small" title="Undo (Ctrl+Z)">↶ Undo</button>
         <button id="edReset" class="ghost small" title="Remove all cuts">Reset</button>
         <span class="grow"></span>
+        <button id="edFull" class="ghost small" title="Full screen (F)">⛶ Full screen</button>
         <label class="ed-speed">Speed <select id="edSpeed"></select></label>
       </div>
       <div class="timeline" id="edTimeline">
         <canvas id="edThumbs"></canvas>
+        <canvas id="edWave"></canvas>
         <div id="edSegs"></div>
         <div id="edHead" class="playhead"></div>
       </div>
-      <div class="hint">Click or drag on the strip to move · <b>✂ Cut here</b> splits the video at that point · click a part and press <b>🗑 Remove part</b> to cut it out · Keys: Space, S, Delete, Ctrl+Z, ← →</div>
+      <div class="hint">Top: pictures · Bottom: sound (<span class="lg g">green</span> = talking, <span class="lg s">grey</span> = silence). Click or drag to move · <b>✂ Cut here</b> splits at that point · click a part, then <b>🗑 Remove part</b> · Keys: Space, S, Delete, Ctrl+Z, ← →, F full screen</div>
       <div class="ed-foot">
         <span id="edOut" class="ed-out"></span>
         <label class="check"><input type="checkbox" id="edKeepOrig" /> Keep the original too</label>

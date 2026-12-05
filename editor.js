@@ -144,6 +144,67 @@ function seekFromEvent(e) {
   render();
 }
 
+// ------------------------------------------------------------------ audio waveform
+const WAVE_BUCKETS = 4000;
+async function makeWave(file) {
+  st.peaks = null; drawWave();
+  if (file.size > 1.2e9) { st.waveNote = "Recording too large to draw sound"; drawWave(); return; }
+  try {
+    const buf = await file.arrayBuffer();
+    if (!st) return;
+    const ab = await audio.ac.decodeAudioData(buf);
+    if (!st) return;
+    const chans = Array.from({ length: ab.numberOfChannels }, (_, i) => ab.getChannelData(i));
+    const n = chans[0].length, per = Math.max(1, Math.floor(n / WAVE_BUCKETS));
+    const peaks = new Float32Array(Math.ceil(n / per));
+    for (let b = 0; b < peaks.length; b++) {
+      let m = 0;
+      const end = Math.min(n, (b + 1) * per);
+      for (const c of chans) for (let i = b * per; i < end; i += 2) { const a = c[i] < 0 ? -c[i] : c[i]; if (a > m) m = a; }
+      peaks[b] = m;
+    }
+    // normalise so quiet recordings are still readable
+    let max = 0; for (const p of peaks) if (p > max) max = p;
+    const k = max > 0 ? 0.95 / max : 1;
+    for (let i = 0; i < peaks.length; i++) peaks[i] *= k;
+    st.peaks = peaks; st.peakDur = ab.duration;
+  } catch (e) {
+    console.warn("waveform:", e);
+    if (st) st.waveNote = "No sound found in this recording";
+  }
+  drawWave();
+}
+
+function drawWave() {
+  const c = $("edWave"); if (!c || !st) return;
+  const dpr = devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight;
+  c.width = Math.max(1, W * dpr); c.height = Math.max(1, H * dpr);
+  const g = c.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.fillStyle = "#0a0f18"; g.fillRect(0, 0, W, H);
+  const mid = H / 2;
+  g.fillStyle = "rgba(255,255,255,.08)"; g.fillRect(0, mid, W, 1);
+  if (!st.peaks) {
+    g.fillStyle = "#64748b"; g.font = "11px system-ui"; g.textBaseline = "middle";
+    g.fillText(st.waveNote || "Reading sound…", 8, mid);
+    return;
+  }
+  const P = st.peaks, cover = Math.min(1, (st.peakDur || st.dur) / st.dur); // share of the timeline the audio covers
+  for (let x = 0; x < W * cover; x++) {
+    const a = Math.floor((x / (W * cover)) * P.length), b = Math.max(a + 1, Math.floor(((x + 1) / (W * cover)) * P.length));
+    let m = 0; for (let i = a; i < b && i < P.length; i++) if (P[i] > m) m = P[i];
+    const h = Math.max(1, m * (H - 4));
+    g.fillStyle = m < 0.06 ? "#334155" : m < 0.25 ? "#22a3a3" : "#34d399"; // grey = silence, teal = quiet, green = speech
+    g.fillRect(x, mid - h / 2, 1, h);
+  }
+}
+
+// ------------------------------------------------------------------ full screen
+function toggleFull() {
+  const box = document.querySelector("#editor .ed-box");
+  if (document.fullscreenElement) document.exitFullscreen();
+  else box.requestFullscreen?.().catch(() => hint("Full screen is not available here"));
+}
+
 async function makeThumbs(url, dur) {
   const c = $("edThumbs"), g = c.getContext("2d");
   const W = c.clientWidth || 800, H = c.clientHeight || 54, dpr = devicePixelRatio || 1;
@@ -270,6 +331,7 @@ function restorePreviewAudio() {
 function close() {
   if (!st) return;
   cancelAnimationFrame(st.raf);
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   const v = $("edVideo");
   v.pause(); v.removeAttribute("src"); v.load();
   $("editor").hidden = true;
@@ -288,7 +350,8 @@ function onKey(e) {
   else if (k === "ArrowLeft" || k === "ArrowRight") {
     const v = $("edVideo"); v.currentTime = Math.max(0, Math.min(st.dur, v.currentTime + (k === "ArrowLeft" ? -1 : 1) * (e.shiftKey ? 5 : 1)));
     st.sel = segAt(v.currentTime); render(); e.preventDefault();
-  } else if (k === "Escape") { close(); e.preventDefault(); }
+  } else if (k === "f" || k === "F") { toggleFull(); e.preventDefault(); }
+  else if (k === "Escape") { if (!document.fullscreenElement) { close(); e.preventDefault(); } }
 }
 
 /**
@@ -305,7 +368,7 @@ export async function openEditor(opts) {
   restorePreviewAudio();
 
   const url = URL.createObjectURL(opts.file);
-  st = { ...opts, url, segs: [], undo: [], sel: null, speed: 1, dur: 0, exporting: false, raf: 0 };
+  st = { ...opts, url, segs: [], undo: [], sel: null, speed: 1, dur: 0, exporting: false, raf: 0, peaks: null, waveNote: "" };
   $("edName").textContent = opts.name;
   $("editor").hidden = false;
   setBusy(false);
@@ -321,6 +384,7 @@ export async function openEditor(opts) {
   previewLoop();
   document.addEventListener("keydown", onKey, true);
   makeThumbs(url, dur);
+  makeWave(opts.file);
 }
 
 // ------------------------------------------------------------------ wiring (once)
@@ -338,7 +402,14 @@ export function initEditor() {
   $("edCancel").onclick = () => { if (st) st.exporting = false; };
   $("edSaveOrig").onclick = async () => { const cb = st.onSaveOriginal; close(); await cb(); };
   $("edExport").onclick = () => exportEdited();
+  $("edFull").onclick = toggleFull;
+  document.addEventListener("fullscreenchange", () => {
+    $("edFull").textContent = document.fullscreenElement ? "🗗 Exit full screen" : "⛶ Full screen";
+    setTimeout(drawWave, 60);
+  });
+  addEventListener("resize", () => { if (st) drawWave(); });
   const v = $("edVideo");
+  v.addEventListener("dblclick", toggleFull);
   v.addEventListener("play", () => ($("edPlay").textContent = "❚❚"));
   v.addEventListener("pause", () => ($("edPlay").textContent = "▶"));
   v.addEventListener("click", togglePlay);
