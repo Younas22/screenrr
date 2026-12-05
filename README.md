@@ -25,6 +25,13 @@ aur recording ke **dauran hi** awaaz se traffic, horn, fan ka noise AI se saaf k
 - **Mouse effects:** cursor ke gird peela highlight aur har click par ripple (left = neela, right = laal)
 - **Zoom:** `Alt+M` ya bar ka 🔍 – jis hisse par zoom karna ho us par box banayein (ya sirf click = 2×). Wapas: `Alt+M` ya `Esc`
 - **Pen / highlight:** pen, highlighter, box, arrow – 4 rang, `Ctrl+Z` undo, `C` clear, `Esc` band
+- **Editor (save se pehle):** recording rukte hi editor khulta hai
+  - **Speed:** 0.5× se 3× tak (awaaz ki pitch theek rehti hai, "chipmunk" awaaz nahi banti)
+  - **Cut:** jahan se kaatna ho wahan "✂ Cut here", phir us hisse par click kar ke "🗑 Remove part" – woh hissa video se nikal jata hai. Undo / Reset bhi hai
+  - Preview mein kata hua hissa skip hota hai aur chuni hui speed par chalta hai, taa ke save se pehle dekh lein
+  - "Save edited video" se nayi file banti hai (export mein taqreeban utna waqt lagta hai jitni lambi final video hai – tab khula rakhein)
+  - "Not saved yet" list mein har recording par "✂ Edit" button bhi hai. Editor nahi chahiye to Save section mein "After recording: Save right away" chun lein
+  - Keys: Space play/pause, S cut, Delete remove, Ctrl+Z undo, ← → aage/peeche
 - **Safe:** recording seedha disk par likhi jaati hai (RAM nahi bharti, lambi recordings theek). Agar save cancel ho jaye ya tab band ho jaye, recording "Recordings not saved yet" list mein mehfooz rehti hai.
 
 ## Install (Developer mode)

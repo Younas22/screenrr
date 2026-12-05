@@ -5,6 +5,7 @@
 // Storage: recording streams to disk (Origin Private File System) while recording, so long recordings
 //          do not fill RAM and nothing is lost if the tab crashes; then saved where you choose.
 
+import { openEditor, initEditor } from "./editor.js";
 import { GtcrnWorkletNode, loadGtcrn, RnnoiseWorkletNode, loadRnnoise } from "./vendor/noise-suppressor/index.js";
 
 const VENDOR = "./vendor/noise-suppressor/";
@@ -17,7 +18,7 @@ const DEFAULTS = {
   micId: "", denoise: "gtcrn", gate: true, gateThr: -50, gain: 4,
   echo: false, chromeNs: false, presence: true,
   baseName: "Recording", saveMode: "ask", countdownOn: true,
-  fxToolbar: true, fxHalo: true, fxClicks: true,
+  fxToolbar: true, fxHalo: true, fxClicks: true, afterRec: "edit",
 };
 const S = { ...DEFAULTS, ...safeJSON(localStorage.getItem("screenrr.settings")) };
 function save() {
@@ -533,7 +534,8 @@ async function finishRecording() {
     const dur = (r.pausedAt || Date.now()) - r.startedAt - r.pausedTotal;
     status(`Recorded ${fmtTime(dur)} · ${fmtBytes(file.size)}`, "ok");
     await renderPending();
-    await saveRecording(r.name, true);
+    if (S.afterRec === "edit") await editRecording(r.name, file);
+    else await saveRecording(r.name, true);
   } catch (e) {
     console.error(e);
     status("Problem finishing the recording: " + e.message, "err");
@@ -579,6 +581,22 @@ async function cleanupSaved() {
     try { await root.removeEntry(n); } catch {}
   }
   localStorage.setItem(SAVED_KEY, JSON.stringify(keep));
+}
+
+async function editRecording(name, file) {
+  if (!file) file = await (await (await navigator.storage.getDirectory()).getFileHandle(name)).getFile();
+  status("Edit your video, or save it as it is");
+  await openEditor({
+    file, name, pickFormat, bitrate: (w, h, fps) => videoBitrate(w, h, fps),
+    onSaveOriginal: () => saveRecording(name, false),
+    onExported: async (newName, keepOriginal) => {
+      if (!keepOriginal) markSaved(name);
+      await renderPending();
+      const f = await (await (await navigator.storage.getDirectory()).getFileHandle(newName)).getFile();
+      showPlayback(f);
+      await saveRecording(newName, false);
+    },
+  });
 }
 
 async function saveRecording(name, auto = false) {
@@ -699,6 +717,7 @@ async function renderPending() {
     li.querySelector(".name").textContent = name;
     const btn = (label, fn) => { const b = document.createElement("button"); b.textContent = label; b.onclick = fn; li.append(b); return b; };
     btn("Play", () => { showPlayback(file); $("preview").dataset.name = name; $("preview").play(); });
+    btn("✂ Edit", () => editRecording(name, file));
     btn("Save as…", () => saveWithDialog(file, name));
     if (dir) btn(`Save to ${dir.name}`, () => saveToFolder(file, name, false).catch((e) => status(e.message, "err")));
     btn("Delete", async () => { if (confirm(`Delete "${name}"? It has not been saved.`)) { await root.removeEntry(name); renderPending(); } });
@@ -757,6 +776,8 @@ async function init() {
   paintSave();
 
   bindCheck("countdownOn", "countdownOn");
+  bindSelect("afterRec", "afterRec");
+  initEditor();
   bindCheck("fxToolbar", "fxToolbar"); bindCheck("fxHalo", "fxHalo"); bindCheck("fxClicks", "fxClicks");
   $("editKeys").addEventListener("click", () => chrome.tabs.create({ url: "chrome://extensions/shortcuts" }));
   paintShortcuts();

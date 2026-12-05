@@ -107,6 +107,9 @@
           <button data-v="ask"><b>Ask every time</b><small>Pick folder &amp; name</small></button>
           <button data-v="folder"><b>My folder</b><small>Always one folder</small></button>
         </div>
+        <div class="row"><span>After recording</span>
+          <select id="afterRec"><option value="edit">Open editor (cut / speed)</option><option value="save">Save right away</option></select>
+        </div>
         <div class="row" id="folderRow"><span id="folderName">No folder chosen</span><button id="pickFolder" class="ghost small">Choose folder</button></div>
       </details>
 
@@ -128,6 +131,42 @@
       </details>
     </aside>
   </main>
+
+  <!-- Editor (opens after recording, or from "Not saved yet") -->
+  <div id="editor" class="editor" hidden>
+    <div class="ed-box">
+      <div class="ed-head">
+        <b>Edit before saving</b><span id="edName" class="ed-name"></span>
+        <button id="edClose" class="ghost small" title="Close (Esc)">✕</button>
+      </div>
+      <div class="ed-stage"><video id="edVideo" playsinline></video><div id="edMsg" class="ed-msg"></div></div>
+      <div class="ed-bar">
+        <button id="edPlay" class="small" title="Play / pause (Space)">▶</button>
+        <span id="edTime" class="ed-time">00:00.0 / 00:00.0</span>
+        <button id="edSplit" class="small" title="Cut at the playhead (S)">✂ Cut here</button>
+        <button id="edDelete" class="small" title="Remove the selected part (Delete)">🗑 Remove part</button>
+        <button id="edUndo" class="ghost small" title="Undo (Ctrl+Z)">↶ Undo</button>
+        <button id="edReset" class="ghost small" title="Remove all cuts">Reset</button>
+        <span class="grow"></span>
+        <label class="ed-speed">Speed <select id="edSpeed"></select></label>
+      </div>
+      <div class="timeline" id="edTimeline">
+        <canvas id="edThumbs"></canvas>
+        <div id="edSegs"></div>
+        <div id="edHead" class="playhead"></div>
+      </div>
+      <div class="hint">Click or drag on the strip to move · <b>✂ Cut here</b> splits the video at that point · click a part and press <b>🗑 Remove part</b> to cut it out · Keys: Space, S, Delete, Ctrl+Z, ← →</div>
+      <div class="ed-foot">
+        <span id="edOut" class="ed-out"></span>
+        <label class="check"><input type="checkbox" id="edKeepOrig" /> Keep the original too</label>
+        <span class="grow"></span>
+        <button id="edSaveOrig" class="ghost">Save without edits</button>
+        <button id="edCancel" class="ghost" hidden>Cancel</button>
+        <button id="edExport" class="rec">✓ Save edited video</button>
+      </div>
+      <div id="edProg" class="ed-prog" hidden><div id="edProgBar"></div></div>
+    </div>
+  </div>
 
   <script type="module" src="recorder.js"></script>
 </body>
