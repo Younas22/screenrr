@@ -342,14 +342,15 @@ async function startRecording(ext = null) {
     vTrack.contentHint = S.hint;
     const vs = vTrack.getSettings();
 
+    const surface = ext ? (ext.kind === "tab" ? "browser" : vs.displaySurface || S.source) : vs.displaySurface || S.source;
+
     // Real frame size (getSettings can report the request, the decoded frame is the truth)
-    const pv = $("preview");
-    pv.srcObject = new MediaStream([vTrack]); pv.muted = true; pv.controls = false;
-    pv.removeAttribute("src");
-    await Promise.race([new Promise((r) => (pv.onloadedmetadata = r)), sleep(2000)]);
-    pv.play().catch(() => {});
-    $("empty").hidden = true;
-    const w = pv.videoWidth || vs.width || W, h = pv.videoHeight || vs.height || H, realFps = Math.round(vs.frameRate || fps);
+    const probe = document.createElement("video");
+    probe.muted = true; probe.srcObject = new MediaStream([vTrack]);
+    await Promise.race([new Promise((r) => (probe.onloadedmetadata = r)), sleep(2000)]);
+    const w = probe.videoWidth || vs.width || W, h = probe.videoHeight || vs.height || H, realFps = Math.round(vs.frameRate || fps);
+    probe.srcObject = null;
+    showLivePreview(vTrack, surface);
 
     // Mix: processed mic + tab/system sound
     const dest = ctx.createMediaStreamDestination();
@@ -368,33 +369,17 @@ async function startRecording(ext = null) {
 
     const { mime, ext: fileExt } = pickFormat();
     const vbps = videoBitrate(w, h, realFps);
-    const name = `${cleanName(S.baseName)} ${stamp()}.${fileExt}`;
-
-    // Stream straight to disk (OPFS) while recording
-    const root = await navigator.storage.getDirectory();
-    const fileHandle = await root.getFileHandle(name, { create: true });
-    const writable = await fileHandle.createWritable();
-
     const mixed = new MediaStream([vTrack, ...dest.stream.getAudioTracks()]);
-    const recorder = new MediaRecorder(mixed, { mimeType: mime, videoBitsPerSecond: vbps, audioBitsPerSecond: 256000 });
 
     rec = {
-      display, dest, sysNodes, recorder, writable, fileHandle, name, bytes: 0,
+      display, dest, sysNodes, mixed, mime, fileExt, vbps, surface,
+      recorder: null, writable: null, fileHandle: null, name: "", bytes: 0,
       writeChain: Promise.resolve(), writeError: null,
       startedAt: 0, pausedAt: 0, pausedTotal: 0, timer: null,
     };
-
-    recorder.ondataavailable = (e) => {
-      if (!e.data.size) return;
-      rec.bytes += e.data.size;
-      const r = rec;
-      r.writeChain = r.writeChain.then(() => r.writable.write(e.data)).catch((err) => { r.writeError ??= err; });
-    };
-    recorder.onstop = () => finishRecording();
-    recorder.onerror = (e) => { status("Recorder error: " + (e.error?.message || "unknown"), "err"); stopRecording(); };
+    await openSegment(rec);
     vTrack.addEventListener("ended", () => stopRecording()); // Chrome's "Stop sharing" bar
 
-    const surface = ext ? (ext.kind === "tab" ? "browser" : vs.displaySurface || "monitor") : vs.displaySurface || S.source;
     const surfaceName = { browser: "Tab", monitor: "Entire screen", window: "Window" }[surface] || surface;
     $("recInfo").textContent =
       `${surfaceName} · ${w}×${h} @ ${realFps} fps · ${(vbps / 1e6).toFixed(1)} Mbps · ${fileExt.toUpperCase()}` +
@@ -405,9 +390,10 @@ async function startRecording(ext = null) {
     if (S.countdownOn) { publish("countdown", { until: Date.now() + 3000 }); await countdown(3); }
     if (!rec || vTrack.readyState === "ended") { if (rec) await finishRecording(); return; }
 
-    recorder.start(1000);
+    rec.recorder.start(1000);
     rec.startedAt = Date.now();
     rec.timer = setInterval(tick, 250);
+    chrome.storage.local.set({ "screenrr.barHidden": false });
     publish("recording");
     setRecordingUI(true);
     if (!$("status").classList.contains("err")) status("● Recording", "rec");
@@ -422,8 +408,67 @@ async function startRecording(ext = null) {
   }
 }
 
+// A "segment" = one output file + one MediaRecorder on the same captured streams.
+// Restart throws the current segment away and opens a fresh one - no need to pick the screen again.
+async function openSegment(r) {
+  r.name = `${cleanName(S.baseName)} ${stamp()}.${r.fileExt}`;
+  const root = await navigator.storage.getDirectory();
+  r.fileHandle = await root.getFileHandle(r.name, { create: true });
+  r.writable = await r.fileHandle.createWritable();
+  r.bytes = 0; r.writeChain = Promise.resolve(); r.writeError = null;
+  const recorder = new MediaRecorder(r.mixed, { mimeType: r.mime, videoBitsPerSecond: r.vbps, audioBitsPerSecond: 256000 });
+  recorder.ondataavailable = (e) => {
+    if (!e.data.size) return;
+    r.bytes += e.data.size;
+    r.writeChain = r.writeChain.then(() => r.writable.write(e.data)).catch((err) => { r.writeError ??= err; });
+  };
+  recorder.onstop = () => { if (!r.restarting) finishRecording(); };
+  recorder.onerror = (e) => { status("Recorder error: " + (e.error?.message || "unknown"), "err"); stopRecording(); };
+  r.recorder = recorder;
+}
+
+let restarting = false;
+async function restartRecording() {
+  const r = rec;
+  if (!r || restarting || !r.recorder || r.recorder.state === "inactive") return;
+  restarting = true; r.restarting = true;
+  try {
+    status("Restarting...");
+    await new Promise((res) => { r.recorder.addEventListener("stop", res, { once: true }); r.recorder.stop(); });
+    await r.writeChain.catch(() => {});
+    try { await r.writable.abort(); } catch {}
+    try { await (await navigator.storage.getDirectory()).removeEntry(r.name); } catch {}
+    r.restarting = false;
+    await openSegment(r);
+    r.pausedAt = 0; r.pausedTotal = 0;
+    $("pauseBtn").textContent = "Pause";
+    if (S.countdownOn) { publish("countdown", { until: Date.now() + 3000 }); await countdown(3); }
+    if (rec !== r) return;
+    r.recorder.start(1000);
+    r.startedAt = Date.now();
+    publish("recording"); tick();
+    status("● Recording (restarted)", "rec");
+  } catch (e) {
+    console.error(e); status("Restart failed: " + e.message, "err");
+  } finally { restarting = false; }
+}
+
+function showLivePreview(track, surface) {
+  const pv = $("preview"), empty = $("empty");
+  pv.removeAttribute("src"); pv.controls = false; pv.muted = true;
+  if (surface === "monitor") {
+    // Showing the whole screen inside itself makes an endless mirror and makes the screen feel stuck
+    pv.srcObject = null;
+    empty.innerHTML = "<b>Recording your entire screen</b><br>Live preview is off here so the screen doesn't mirror itself.<br>Use the bar on any tab, or <kbd>Alt+S</kbd> to stop.";
+    empty.hidden = false;
+  } else {
+    pv.srcObject = new MediaStream([track]); pv.play().catch(() => {});
+    empty.hidden = true;
+  }
+}
+
 async function countdown(n) {
-  const el = $("countdown"); el.hidden = false;
+  const el = $("countdown"); el.hidden = false; el.textContent = n;
   for (let i = n; i > 0; i--) { el.textContent = i; await sleep(1000); }
   el.hidden = true;
 }
@@ -460,6 +505,7 @@ function releaseCapture(r) {
   try { micOut.disconnect(r.dest); } catch {}
   r.sysNodes.forEach((n) => { try { n.disconnect(); } catch {} });
   $("preview").srcObject = null;
+  $("empty").textContent = "Your recording preview appears here";
 }
 
 async function abortRecording() {
@@ -509,6 +555,7 @@ function setRecordingUI(on) {
   $("startBtn").disabled = on;
   $("pauseBtn").disabled = !on; $("pauseBtn").textContent = "Pause";
   $("stopBtn").disabled = !on;
+  $("restartBtn").disabled = !on;
   // settings that need a rebuild are locked while recording
   for (const id of ["mic", "denoise", "echo", "chromeNs", "presence", "quality", "fps", "bitrate", "hint", "format", "sysAudio", "testMic"]) $(id).disabled = on;
   document.querySelectorAll("#sourceSeg button").forEach((b) => (b.disabled = on));
@@ -632,6 +679,7 @@ async function paintSave() {
   $("folderRow").style.display = S.saveMode === "folder" ? "flex" : "none";
   $("folderName").textContent = dir ? `📁 ${dir.name}` : "No folder chosen";
   $("pickFolder").textContent = dir ? "Change folder" : "Choose folder";
+  $("saveSummary").textContent = S.saveMode === "folder" ? (dir ? `Folder: ${dir.name}` : "Folder not chosen") : "Ask every time";
 }
 
 // ---- pending (unsaved) list
@@ -642,7 +690,7 @@ async function renderPending() {
   const dir = await kvGet("dir").catch(() => null);
   let count = 0;
   for await (const [name, handle] of root.entries()) {
-    if (handle.kind !== "file" || saved.has(name) || (rec && rec.name === name)) continue;
+    if (handle.kind !== "file" || name.endsWith(".crswap") || saved.has(name) || (rec && rec.name === name)) continue;
     const file = await handle.getFile();
     if (file.size === 0) { try { await root.removeEntry(name); } catch {} continue; }
     count++;
@@ -679,8 +727,12 @@ async function init() {
   bindCheck("sysAudio", "sysAudio", () => ($("sysVolRow").style.display = S.sysAudio ? "flex" : "none"));
   $("sysVolRow").style.display = S.sysAudio ? "flex" : "none";
   bindRange("sysVol", "sysVol", (v) => v + "%", () => rec?.sysNodes[1]?.gain.setTargetAtTime(S.sysVol / 100, ctx.currentTime, 0.05));
-  bindSelect("quality", "quality"); bindSelect("fps", "fps"); bindSelect("bitrate", "bitrate");
-  bindSelect("hint", "hint"); bindSelect("format", "format");
+  const paintVideo = () => {
+    const q = $("quality").selectedOptions[0].textContent.replace(/ \(.*\)/, "");
+    $("videoSummary").textContent = `${q} · ${S.fps} fps · ${S.format.toUpperCase()}${S.bitrate === "ultra" ? " · Ultra" : ""}`;
+  };
+  for (const [id, key] of [["quality", "quality"], ["fps", "fps"], ["bitrate", "bitrate"], ["hint", "hint"], ["format", "format"]]) bindSelect(id, key, paintVideo);
+  paintVideo();
 
   const rebuild = () => setupMic().catch((e) => status("Mic error: " + e.message, "err"));
   bindSelect("mic", "micId", rebuild);
@@ -714,6 +766,7 @@ async function init() {
   $("startBtn").addEventListener("click", () => startRecording());
   $("pauseBtn").addEventListener("click", togglePause);
   $("stopBtn").addEventListener("click", stopRecording);
+  $("restartBtn").addEventListener("click", () => { if (confirm("Start again from zero? The current recording will be thrown away.")) restartRecording(); });
 
   navigator.mediaDevices.addEventListener("devicechange", () => refreshMics());
   meterLoop();
@@ -738,6 +791,7 @@ async function init() {
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg?.type === "control") {
     if (msg.action === "stop") stopRecording();
+    else if (msg.action === "restart") restartRecording();
     else if (msg.action === "toggle-pause") togglePause();
   } else if (msg?.type === "start") {
     startRecording(msg);

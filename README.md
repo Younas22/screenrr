@@ -16,10 +16,12 @@ aur recording ke **dauran hi** awaaz se traffic, horn, fan ka noise AI se saaf k
 - **Video quality:** Native / 4K / 2K / 1080p / 720p, 30 ya 60 fps, High / Ultra bitrate, "Sharp text" ya "Motion" mode
 - **Format:** MP4 (H.264) – na chale to WebM (VP9)
 - **Save:** har dafa "Save As" dialog (folder aur naam khud chunein), ya ek fixed folder chun lein
-- **Har tab par control bar:** recording ke dauran jis tab par bhi jayein, neeche ek chhoti bar aati hai jis mein timer (kitne minute record hue), Pause/Resume, Stop, pen tools aur zoom hain. Bar ko drag karke kahin bhi rakh sakte hain, "–" se chhota kar sakte hain. Toolbar icon par bhi **REC** badge dikhta hai.
-- **Shortcuts:** `Alt+S` start/stop, `Alt+P` pause/resume, `Alt+H` pen, `Alt+M` zoom (badalne ke liye: `chrome://extensions/shortcuts`)
+- **Har tab par control bar:** recording ke dauran jis tab par bhi jayein, neeche ek chhoti bar aati hai: timer (kitne minute record hue), Pause/Resume, **Restart**, Stop, pen tools aur zoom. Bar ko drag karke kahin bhi rakh sakte hain, **⌄** se chhupa sakte hain (`Alt+B` se wapas). Toolbar icon par **REC** badge.
+- **Restart:** galti ho jaye to bar ka ↻ (do dafa click), page ka "Restart" button, ya `Alt+R` do dafa – wahi screen/tab dobara chune baghair recording zero se shuru.
+- **Shortcuts:** `Alt+S` start/stop, `Alt+P` pause/resume, `Alt+R` (2×) restart, `Alt+B` bar hide/show, `Alt+H` pen, `Alt+M` zoom (badalne ke liye: `chrome://extensions/shortcuts`)
   - "Specific tab" mode mein `Alt+S` usi tab ko foran record karta hai jis par aap hain (picker nahi aata)
   - "Entire screen" / "Window" mode mein `Alt+S` Chrome ka picker kholta hai
+  - "Entire screen" record karte waqt recorder page par live preview band rehta hai, taa ke screen apne andar aaina na bane (mirror effect / atki hui screen)
 - **Mouse effects:** cursor ke gird peela highlight aur har click par ripple (left = neela, right = laal)
 - **Zoom:** `Alt+M` ya bar ka 🔍 – jis hisse par zoom karna ho us par box banayein (ya sirf click = 2×). Wapas: `Alt+M` ya `Esc`
 - **Pen / highlight:** pen, highlighter, box, arrow – 4 rang, `Ctrl+Z` undo, `C` clear, `Esc` band

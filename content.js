@@ -8,7 +8,8 @@
   window.__screenrrOverlay = true;
   if (window.top !== window) return; // top frame only
 
-  const REC_KEY = "screenrr.rec", FX_KEY = "screenrr.fx", POS_KEY = "screenrr.barPos";
+  const REC_KEY = "screenrr.rec", FX_KEY = "screenrr.fx", POS_KEY = "screenrr.barPos", HIDE_KEY = "screenrr.barHidden";
+  let barHidden = false;
   let rec = { state: "idle" };
   let fx = { toolbar: true, halo: true, clicks: true };
   let barPos = null;
@@ -40,24 +41,24 @@
   #countdown { position: fixed; inset: 0; display: none; place-items: center; font-size: 140px; font-weight: 800; color: #fff;
                text-shadow: 0 4px 30px rgba(0,0,0,.6); background: rgba(0,0,0,.25); pointer-events: none; }
 
-  #bar { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); display: none; align-items: center; gap: 4px;
-         background: rgba(17, 24, 39, .94); color: #fff; padding: 6px 8px; border-radius: 14px; pointer-events: auto;
-         box-shadow: 0 8px 30px rgba(0,0,0,.35); user-select: none; font-size: 13px; border: 1px solid rgba(255,255,255,.08); }
+  #bar { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); display: none; align-items: center; gap: 2px;
+         background: rgba(17, 24, 39, .92); color: #fff; padding: 4px 6px; border-radius: 12px; pointer-events: auto;
+         box-shadow: 0 6px 24px rgba(0,0,0,.3); user-select: none; font-size: 12px; border: 1px solid rgba(255,255,255,.08); }
   #bar.placed { transform: none; }
-  #bar button { all: unset; cursor: pointer; width: 30px; height: 30px; display: grid; place-items: center; border-radius: 8px; color: #e5e7eb; }
+  #bar button { all: unset; cursor: pointer; width: 26px; height: 26px; display: grid; place-items: center; border-radius: 7px; color: #e5e7eb; }
+  #bar button.confirm { background: #dc2626; color: #fff; width: auto; padding: 0 8px; font-size: 11px; font-weight: 600; }
   #bar button:hover { background: rgba(255,255,255,.12); }
   #bar button.on { background: #2563eb; color: #fff; }
-  #bar svg { width: 17px; height: 17px; }
+  #bar svg { width: 15px; height: 15px; }
   .grip { cursor: grab; padding: 0 4px; color: #6b7280; font-size: 14px; letter-spacing: -2px; }
-  .dot { width: 10px; height: 10px; border-radius: 50%; background: #ef4444; margin-left: 2px; animation: blink 1.2s infinite; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #ef4444; margin-left: 2px; animation: blink 1.2s infinite; }
   .paused .dot { background: #eab308; animation: none; }
   @keyframes blink { 50% { opacity: .35; } }
-  #time { font-variant-numeric: tabular-nums; font-weight: 600; min-width: 58px; padding: 0 4px; }
-  .sep { width: 1px; height: 20px; background: rgba(255,255,255,.15); margin: 0 3px; }
+  #time { font-variant-numeric: tabular-nums; font-weight: 600; min-width: 44px; padding: 0 4px; }
+  .sep { width: 1px; height: 16px; background: rgba(255,255,255,.15); margin: 0 3px; }
   #stop { color: #fca5a5 !important; }
-  .sw { width: 16px !important; height: 16px !important; border-radius: 50% !important; border: 2px solid transparent; margin: 0 2px; }
+  .sw { width: 13px !important; height: 13px !important; border-radius: 50% !important; border: 2px solid transparent; margin: 0 2px; }
   .sw.on { border-color: #fff; background-clip: padding-box; }
-  .mini .tools { display: none; }
 </style>
 <canvas id="draw"></canvas>
 <div id="fx"></div>
@@ -71,6 +72,7 @@
   <span class="grip" title="Drag to move">⋮⋮</span>
   <span class="dot"></span><span id="time">00:00</span>
   <button id="pause" title="Pause / resume (Alt+P)"></button>
+  <button id="restart" title="Start again from zero (Alt+R twice)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg></button>
   <button id="stop" title="Stop (Alt+S)"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></svg></button>
   <span class="tools" style="display:contents">
     <span class="sep"></span>
@@ -87,11 +89,12 @@
     <span class="sep"></span>
     <button id="zoom" title="Zoom into an area (Alt+M)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/><path d="M11 8v6M8 11h6"/></svg></button>
   </span>
-  <button id="min" title="Make smaller"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 12h12"/></svg></button>
+  <button id="hide" title="Hide this bar (Alt+B to show again)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
 </div>`;
   const $ = (id) => root.getElementById(id);
   const bar = $("bar"), canvas = $("draw"), g = canvas.getContext("2d");
   const ICON_PAUSE = '<svg viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1" fill="currentColor"/><rect x="14" y="5" width="4" height="14" rx="1" fill="currentColor"/></svg>';
+  const ICON_RESTART = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>';
   const ICON_PLAY = '<svg viewBox="0 0 24 24"><path d="M7 5v14l12-7z" fill="currentColor"/></svg>';
 
   function mounted() { return host.isConnected; }
@@ -131,7 +134,7 @@
       paint(); renderRec.cdTimer = setInterval(paint, 100);
     } else cd.style.display = "none";
 
-    bar.style.display = active && fx.toolbar ? "flex" : "none";
+    bar.style.display = active && fx.toolbar && !barHidden ? "flex" : "none";
     bar.classList.toggle("paused", rec.state === "paused");
     $("pause").innerHTML = rec.state === "paused" ? ICON_PLAY : ICON_PAUSE;
     $("pause").title = rec.state === "paused" ? "Resume (Alt+P)" : "Pause (Alt+P)";
@@ -164,7 +167,19 @@
   const send = (msg) => chrome.runtime.sendMessage(msg).catch(() => toast("Recorder page is not open"));
   $("pause").onclick = () => send({ type: "control", action: "toggle-pause" });
   $("stop").onclick = () => send({ type: "control", action: "stop" });
-  $("min").onclick = () => { bar.classList.toggle("mini"); applyBarPos(); };
+  $("hide").onclick = () => { chrome.storage.local.set({ [HIDE_KEY]: true }); toast("Bar hidden · press Alt+B to show it"); };
+  // Restart needs a second click so a recording is never thrown away by accident
+  let restartArmed = null;
+  $("restart").onclick = () => {
+    const b = $("restart");
+    if (restartArmed) {
+      clearTimeout(restartArmed); restartArmed = null; b.classList.remove("confirm"); b.innerHTML = ICON_RESTART;
+      send({ type: "control", action: "restart" });
+      return;
+    }
+    b.classList.add("confirm"); b.textContent = "Restart?";
+    restartArmed = setTimeout(() => { restartArmed = null; b.classList.remove("confirm"); b.innerHTML = ICON_RESTART; }, 3000);
+  };
 
   // ---------------------------------------------------------------- mouse effects
   const halo = $("halo");
@@ -332,6 +347,10 @@
 
   // ---------------------------------------------------------------- keys (only while a tool is active)
   addEventListener("keydown", (e) => {
+    if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (e.code === "KeyH" || e.code === "KeyM")) {
+      if (e.code === "KeyH") setTool(tool ? null : "pen"); else (zoomMode ? exitZoomMode() : enterZoomMode());
+      e.preventDefault(); e.stopPropagation(); return;
+    }
     if (!tool && !zoomMode && !zoomed) return;
     if (e.key === "Escape") {
       if (zoomMode) exitZoomMode(); else if (tool) setTool(null); else if (zoomed) zoomOut();
@@ -344,6 +363,7 @@
 
   // ---------------------------------------------------------------- messages & storage
   chrome.runtime.onMessage.addListener((msg) => {
+    if (msg?.type === "toast") { toast(msg.text); return; }
     if (msg?.type !== "tool") return;
     if (msg.action === "toggle-draw") setTool(tool ? null : "pen");
     if (msg.action === "toggle-zoom") (zoomMode ? exitZoomMode() : enterZoomMode());
@@ -352,15 +372,16 @@
     if (area !== "local") return;
     if (ch[FX_KEY]) fx = { ...fx, ...(ch[FX_KEY].newValue || {}) };
     if (ch[POS_KEY]) barPos = ch[POS_KEY].newValue || null;
+    if (ch[HIDE_KEY]) barHidden = !!ch[HIDE_KEY].newValue;
     if (ch[REC_KEY]) {
       const was = rec.state;
       rec = ch[REC_KEY].newValue || { state: "idle" };
       if (rec.state === "idle" && was !== "idle") { setTool(null); if (zoomed) zoomOut(); exitZoomMode(); strokes = []; redraw(); }
     }
-    if (ch[FX_KEY] || ch[POS_KEY] || ch[REC_KEY]) renderRec();
+    if (ch[FX_KEY] || ch[POS_KEY] || ch[REC_KEY] || ch[HIDE_KEY]) renderRec();
   });
-  chrome.storage.local.get([REC_KEY, FX_KEY, POS_KEY]).then((v) => {
-    rec = v[REC_KEY] || rec; fx = { ...fx, ...(v[FX_KEY] || {}) }; barPos = v[POS_KEY] || null;
+  chrome.storage.local.get([REC_KEY, FX_KEY, POS_KEY, HIDE_KEY]).then((v) => {
+    rec = v[REC_KEY] || rec; fx = { ...fx, ...(v[FX_KEY] || {}) }; barPos = v[POS_KEY] || null; barHidden = !!v[HIDE_KEY];
     renderRec();
   });
 })();

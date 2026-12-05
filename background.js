@@ -1,6 +1,6 @@
 // Screenrr service worker
 // - opens / focuses the recorder page
-// - keyboard shortcuts (Alt+S start/stop, Alt+P pause, Alt+H draw, Alt+M zoom)
+// - keyboard shortcuts (Alt+S start/stop, Alt+P pause, Alt+B bar, Alt+R restart; Alt+H/Alt+M live in content.js)
 // - starts a recording of the tab you are on straight from Alt+S (tabCapture), or shows Chrome's picker
 // - REC badge on the toolbar icon
 
@@ -90,6 +90,7 @@ chrome.storage.onChanged.addListener((ch, area) => {
 });
 
 // ------------------------------------------------------------ shortcuts
+let lastRestartPress = 0;
 chrome.commands.onCommand.addListener(async (command, tab) => {
   try {
     if (command === "toggle-record") {
@@ -98,8 +99,16 @@ chrome.commands.onCommand.addListener(async (command, tab) => {
       else toRecorder({ type: "control", action: "stop" });
     } else if (command === "toggle-pause") {
       toRecorder({ type: "control", action: "toggle-pause" });
-    } else if (command === "toggle-draw" || command === "toggle-zoom") {
-      if (tab?.id >= 0) toTab(tab.id, { type: "tool", action: command });
+    } else if (command === "toggle-bar") {
+      const v = (await chrome.storage.local.get("screenrr.barHidden"))["screenrr.barHidden"];
+      await chrome.storage.local.set({ "screenrr.barHidden": !v });
+      if (tab?.id >= 0) toTab(tab.id, { type: "toast", text: !v ? "Bar hidden · Alt+B to show" : "Bar shown" });
+    } else if (command === "restart") {
+      const rec = await getRec();
+      if (rec.state === "idle") return;
+      const now = Date.now();
+      if (now - lastRestartPress < 2500) { lastRestartPress = 0; toRecorder({ type: "control", action: "restart" }); }
+      else { lastRestartPress = now; if (tab?.id >= 0) toTab(tab.id, { type: "toast", text: "Press Alt+R again to restart from zero" }); }
     }
   } catch (e) {
     console.error("Screenrr shortcut failed:", e);
