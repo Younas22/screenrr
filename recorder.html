@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Screenrr - Clear Screen Recorder</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" href="icons/icon48.png" />
+  <link rel="stylesheet" href="recorder.css" />
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><img src="icons/icon48.png" alt="" /><span>Screenrr</span></div>
+    <div class="status" id="status">Ready</div>
+  </header>
+
+  <main class="grid">
+    <!-- LEFT: settings -->
+    <section class="col">
+      <div class="card">
+        <h2>1. What to record</h2>
+        <div class="seg" id="sourceSeg">
+          <button data-v="browser" title="Record a single Chrome tab">
+            <b>Specific tab</b><small>Only one tab, with tab sound</small>
+          </button>
+          <button data-v="monitor" title="Record your whole screen">
+            <b>Entire screen</b><small>Everything on the monitor</small>
+          </button>
+          <button data-v="window" title="Record one app window">
+            <b>Window</b><small>One app window</small>
+          </button>
+        </div>
+        <label class="row check"><input type="checkbox" id="sysAudio" /> Record tab / computer sound too</label>
+        <div class="row" id="sysVolRow"><span>Sound volume</span><input type="range" id="sysVol" min="0" max="150" step="5" /><output id="sysVolOut"></output></div>
+      </div>
+
+      <div class="card">
+        <h2>2. Video quality</h2>
+        <div class="row"><span>Resolution</span>
+          <select id="quality">
+            <option value="native">Native (as sharp as the source)</option>
+            <option value="2160">4K (2160p)</option>
+            <option value="1440">2K (1440p)</option>
+            <option value="1080">Full HD (1080p)</option>
+            <option value="720">HD (720p)</option>
+          </select>
+        </div>
+        <div class="row"><span>Frame rate</span>
+          <select id="fps"><option value="30">30 fps</option><option value="60">60 fps (smooth)</option></select>
+        </div>
+        <div class="row"><span>Bitrate</span>
+          <select id="bitrate"><option value="high">High</option><option value="ultra">Ultra (bigger files)</option></select>
+        </div>
+        <div class="row"><span>Optimise for</span>
+          <select id="hint"><option value="detail">Sharp text (slides, code, docs)</option><option value="motion">Motion (video, games)</option></select>
+        </div>
+        <div class="row"><span>File format</span>
+          <select id="format"><option value="mp4">MP4 (plays everywhere)</option><option value="webm">WebM</option></select>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>3. Microphone</h2>
+        <div class="row"><span>Mic</span><select id="mic"></select></div>
+        <div class="meter"><div id="meterBar"></div><div class="gateMark" id="gateMark"></div></div>
+        <div class="hint" id="meterHint">Speak normally - the bar should reach the yellow area.</div>
+
+        <div class="row"><span>Noise removal</span>
+          <select id="denoise">
+            <option value="gtcrn">AI Max - traffic, horns, fans (recommended)</option>
+            <option value="rnnoise">AI Light - lower CPU</option>
+            <option value="off">Off</option>
+          </select>
+        </div>
+        <label class="row check"><input type="checkbox" id="gate" /> Silence gaps between words (noise gate)</label>
+        <div class="row" id="gateRow"><span>Gate level</span><input type="range" id="gateThr" min="-75" max="-25" step="1" /><output id="gateThrOut"></output></div>
+        <div class="row"><span>Voice boost</span><input type="range" id="gain" min="-6" max="18" step="1" /><output id="gainOut"></output></div>
+
+        <details>
+          <summary>Advanced</summary>
+          <label class="row check"><input type="checkbox" id="echo" /> Echo cancel (only if you use speakers, not headphones)</label>
+          <label class="row check"><input type="checkbox" id="chromeNs" /> Also use Chrome's own noise filter (extra strong, can sound thinner)</label>
+          <label class="row check"><input type="checkbox" id="presence" /> Voice clarity EQ (clearer, more present voice)</label>
+        </details>
+
+        <div class="btns">
+          <button id="testMic" class="ghost">Test mic (5 s)</button>
+          <button id="monitor" class="ghost">Listen live (headphones)</button>
+        </div>
+        <audio id="testAudio" controls hidden></audio>
+      </div>
+
+      <div class="card">
+        <h2>4. Save</h2>
+        <div class="row"><span>File name</span><input type="text" id="baseName" placeholder="Recording" /></div>
+        <div class="seg two" id="saveSeg">
+          <button data-v="ask"><b>Ask every time</b><small>Choose folder &amp; name after recording</small></button>
+          <button data-v="folder"><b>My folder</b><small>Always save in one folder</small></button>
+        </div>
+        <div class="row" id="folderRow"><span id="folderName">No folder chosen</span><button id="pickFolder" class="ghost">Choose folder</button></div>
+      </div>
+    </section>
+
+    <!-- RIGHT: record -->
+    <section class="col">
+      <div class="card stage">
+        <video id="preview" muted playsinline></video>
+        <div class="empty" id="empty">Your recording preview appears here</div>
+        <div class="countdown" id="countdown" hidden></div>
+      </div>
+
+      <div class="card controls">
+        <div class="timer" id="timer">00:00:00</div>
+        <div class="info" id="recInfo"></div>
+        <div class="btns big">
+          <button id="startBtn" class="rec">● Start recording</button>
+          <button id="pauseBtn" class="ghost" disabled>Pause</button>
+          <button id="stopBtn" class="stop" disabled>■ Stop</button>
+        </div>
+        <label class="row check"><input type="checkbox" id="countdownOn" /> 3-second countdown before recording</label>
+      </div>
+
+      <div class="card">
+        <h2>Recordings not saved yet</h2>
+        <ul id="pending" class="pending"></ul>
+        <div class="hint" id="pendingEmpty">Nothing waiting. Recordings are kept safely here until you save them.</div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="recorder.js"></script>
+</body>
+</html>

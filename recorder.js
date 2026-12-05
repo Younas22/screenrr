@@ -1,0 +1,679 @@
+// Screenrr recorder page.
+// Video: getDisplayMedia (tab / screen / window) -> MediaRecorder, high bitrate, H.264 MP4 when available.
+// Audio: chosen mic -> high-pass -> AI denoiser (GTCRN or RNNoise, WASM) -> noise gate -> EQ -> compressor
+//        -> limiter, mixed with tab/system sound. Everything is cleaned live, nothing to fix later.
+// Storage: recording streams to disk (Origin Private File System) while recording, so long recordings
+//          do not fill RAM and nothing is lost if the tab crashes; then saved where you choose.
+
+import { GtcrnWorkletNode, loadGtcrn, RnnoiseWorkletNode, loadRnnoise } from "./vendor/noise-suppressor/index.js";
+
+const VENDOR = "./vendor/noise-suppressor/";
+const $ = (id) => document.getElementById(id);
+
+// ---------------------------------------------------------------- settings
+const DEFAULTS = {
+  source: "browser", sysAudio: true, sysVol: 100,
+  quality: "native", fps: "30", bitrate: "high", hint: "detail", format: "mp4",
+  micId: "", denoise: "gtcrn", gate: true, gateThr: -50, gain: 4,
+  echo: false, chromeNs: false, presence: true,
+  baseName: "Recording", saveMode: "ask", countdownOn: true,
+};
+const S = { ...DEFAULTS, ...safeJSON(localStorage.getItem("screenrr.settings")) };
+function save() { localStorage.setItem("screenrr.settings", JSON.stringify(S)); }
+function safeJSON(t) { try { return JSON.parse(t) || {}; } catch { return {}; } }
+
+const QUALITY = {
+  native: [3840, 2160], "2160": [3840, 2160], "1440": [2560, 1440], "1080": [1920, 1080], "720": [1280, 720],
+};
+
+// ---------------------------------------------------------------- state
+let ctx = null;            // AudioContext @ 48 kHz
+let micOut = null;         // GainNode: fully processed mic
+let analyser = null;
+let mic = { stream: null, nodes: [], denoiser: null, gate: null, makeup: null };
+const wasm = {};           // cached wasm binaries
+const modulesLoaded = new Set();
+let monitorOn = false;
+
+let rec = null;            // active recording state
+let micBusy = Promise.resolve();
+
+// ---------------------------------------------------------------- UI helpers
+function status(text, cls = "") { const el = $("status"); el.textContent = text; el.className = "status " + cls; }
+function bindSeg(id, key, onChange) {
+  const seg = $(id);
+  const paint = () => seg.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.v === S[key]));
+  seg.addEventListener("click", (e) => {
+    const b = e.target.closest("button"); if (!b || b.disabled) return;
+    S[key] = b.dataset.v; save(); paint(); onChange?.();
+  });
+  paint();
+}
+function bindSelect(id, key, onChange) {
+  const el = $(id); el.value = S[key];
+  el.addEventListener("change", () => { S[key] = el.value; save(); onChange?.(); });
+}
+function bindCheck(id, key, onChange) {
+  const el = $(id); el.checked = !!S[key];
+  el.addEventListener("change", () => { S[key] = el.checked; save(); onChange?.(); });
+}
+function bindRange(id, key, fmt, onInput) {
+  const el = $(id), out = $(id + "Out");
+  el.value = S[key]; if (out) out.textContent = fmt(S[key]);
+  el.addEventListener("input", () => { S[key] = Number(el.value); if (out) out.textContent = fmt(S[key]); save(); onInput?.(); });
+}
+function fmtBytes(n) {
+  if (n > 1e9) return (n / 1e9).toFixed(2) + " GB";
+  if (n > 1e6) return (n / 1e6).toFixed(1) + " MB";
+  return Math.max(1, Math.round(n / 1e3)) + " KB";
+}
+function fmtTime(ms) {
+  const s = Math.floor(ms / 1000);
+  return [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60].map((v) => String(v).padStart(2, "0")).join(":");
+}
+function stamp() {
+  const d = new Date(), p = (v) => String(v).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}-${p(d.getMinutes())}-${p(d.getSeconds())}`;
+}
+function cleanName(s) { return (s || "Recording").replace(/[\\/:*?"<>|#&']+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80) || "Recording"; }
+
+// ---------------------------------------------------------------- audio engine
+async function ensureCtx() {
+  if (ctx) return ctx;
+  ctx = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
+  micOut = ctx.createGain();
+  analyser = ctx.createAnalyser();
+  analyser.fftSize = 2048;
+  micOut.connect(analyser);
+  await ctx.audioWorklet.addModule("noise-gate.js");
+  return ctx;
+}
+
+async function makeDenoiser(kind) {
+  if (kind === "gtcrn") {
+    wasm.gtcrn ??= await loadGtcrn({ url: VENDOR + "gtcrn.wasm" });
+    if (!modulesLoaded.has("gtcrn")) { await ctx.audioWorklet.addModule(VENDOR + "gtcrn/workletProcessor.js"); modulesLoaded.add("gtcrn"); }
+    return new GtcrnWorkletNode(ctx, { maxChannels: 1, wasmBinary: wasm.gtcrn });
+  }
+  if (kind === "rnnoise") {
+    wasm.rnnoise ??= await loadRnnoise({ url: VENDOR + "rnnoise.wasm", simdUrl: VENDOR + "rnnoise_simd.wasm" });
+    if (!modulesLoaded.has("rnnoise")) { await ctx.audioWorklet.addModule(VENDOR + "rnnoise/workletProcessor.js"); modulesLoaded.add("rnnoise"); }
+    return new RnnoiseWorkletNode(ctx, { maxChannels: 1, wasmBinary: wasm.rnnoise });
+  }
+  return null;
+}
+
+function teardownMic() {
+  for (const n of mic.nodes) { try { n.disconnect(); } catch {} }
+  try { mic.denoiser?.destroy?.(); } catch {}
+  mic.stream?.getTracks().forEach((t) => t.stop());
+  mic = { stream: null, nodes: [], denoiser: null, gate: null, makeup: null };
+}
+
+// Serialised so quick setting changes never build two chains at once.
+function setupMic() { micBusy = micBusy.then(buildMic, buildMic); return micBusy; }
+
+async function buildMic() {
+  await ensureCtx();
+  teardownMic();
+  if (S.micId === "none") { $("meterHint").textContent = "No microphone - only screen sound will be recorded."; return; }
+
+  const audio = {
+    channelCount: { ideal: 1 },
+    sampleRate: { ideal: 48000 },
+    echoCancellation: S.echo,
+    noiseSuppression: S.chromeNs,
+    autoGainControl: false, // we level the voice ourselves, Chrome's AGC pumps the background noise up
+  };
+  if (S.micId) audio.deviceId = { exact: S.micId };
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio });
+  } catch (e) {
+    if (S.micId && (e.name === "OverconstrainedError" || e.name === "NotFoundError")) {
+      delete audio.deviceId; S.micId = ""; save();
+      stream = await navigator.mediaDevices.getUserMedia({ audio });
+    } else throw e;
+  }
+  mic.stream = stream;
+
+  const src = ctx.createMediaStreamSource(stream);
+  const mono = ctx.createGain();
+  mono.channelCount = 1; mono.channelCountMode = "explicit"; mono.channelInterpretation = "speakers";
+
+  // Traffic rumble / engine / AC hum lives below ~90 Hz; a voice has nothing useful there.
+  const hp1 = ctx.createBiquadFilter(); hp1.type = "highpass"; hp1.frequency.value = 85; hp1.Q.value = 0.707;
+  const hp2 = ctx.createBiquadFilter(); hp2.type = "highpass"; hp2.frequency.value = 85; hp2.Q.value = 0.707; // 24 dB/oct total
+
+  let denoiser = null;
+  if (S.denoise !== "off") {
+    try { denoiser = await makeDenoiser(S.denoise); }
+    catch (e) { console.error(e); status("AI noise removal could not start: " + e.message, "err"); }
+  }
+
+  const gate = new AudioWorkletNode(ctx, "noise-gate", {
+    numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
+    parameterData: { threshold: S.gateThr, enabled: S.gate ? 1 : 0 },
+  });
+
+  // Gentle clarity: cut boxiness, add presence, tame harsh hiss.
+  const mud = ctx.createBiquadFilter(); mud.type = "peaking"; mud.frequency.value = 300; mud.Q.value = 1; mud.gain.value = S.presence ? -2 : 0;
+  const pres = ctx.createBiquadFilter(); pres.type = "peaking"; pres.frequency.value = 3500; pres.Q.value = 0.9; pres.gain.value = S.presence ? 2.5 : 0;
+  const air = ctx.createBiquadFilter(); air.type = "lowpass"; air.frequency.value = 16000; air.Q.value = 0.707;
+
+  // Leveler: keeps soft and loud words even (podcast style).
+  const comp = ctx.createDynamicsCompressor();
+  comp.threshold.value = -22; comp.knee.value = 8; comp.ratio.value = 3.5; comp.attack.value = 0.005; comp.release.value = 0.18;
+  const makeup = ctx.createGain(); makeup.gain.value = dbToGain(S.gain);
+  // Brick-wall-ish limiter: no clipping even if you shout.
+  const lim = ctx.createDynamicsCompressor();
+  lim.threshold.value = -2; lim.knee.value = 0; lim.ratio.value = 20; lim.attack.value = 0.001; lim.release.value = 0.06;
+
+  const chain = [src, mono, hp1, hp2, ...(denoiser ? [denoiser] : []), gate, mud, pres, air, comp, makeup, lim];
+  for (let i = 0; i < chain.length - 1; i++) chain[i].connect(chain[i + 1]);
+  lim.connect(micOut);
+
+  mic.nodes = chain; mic.denoiser = denoiser; mic.gate = gate; mic.makeup = makeup;
+  const label = stream.getAudioTracks()[0]?.label || "microphone";
+  $("meterHint").textContent = `Using: ${label}` + (denoiser ? "  ·  AI noise removal on" : "");
+}
+
+function dbToGain(db) { return Math.pow(10, db / 20); }
+
+// Live tweaks without rebuilding the chain
+function applyGate() {
+  if (!mic.gate) return;
+  mic.gate.parameters.get("threshold").setValueAtTime(S.gateThr, ctx.currentTime);
+  mic.gate.parameters.get("enabled").setValueAtTime(S.gate ? 1 : 0, ctx.currentTime);
+  paintGateMark();
+}
+function applyGain() { mic.makeup?.gain.setTargetAtTime(dbToGain(S.gain), ctx.currentTime, 0.05); }
+
+// ---------------------------------------------------------------- level meter
+const meterBuf = new Float32Array(2048);
+function meterLoop() {
+  if (analyser) {
+    analyser.getFloatTimeDomainData(meterBuf);
+    let peak = 0;
+    for (let i = 0; i < meterBuf.length; i++) peak = Math.max(peak, Math.abs(meterBuf[i]));
+    const db = 20 * Math.log10(peak || 1e-6);
+    const pct = Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
+    const bar = $("meterBar");
+    bar.style.width = pct + "%";
+    bar.style.background = pct > 85 ? "var(--red)" : pct > 60 ? "var(--yellow)" : "var(--green)";
+  }
+  requestAnimationFrame(meterLoop);
+}
+function paintGateMark() {
+  // gate acts on the signal before leveling; approximate its position on the meter
+  $("gateMark").style.left = Math.max(0, Math.min(100, ((S.gateThr + 60) / 60) * 100)) + "%";
+  $("gateMark").style.display = S.gate ? "block" : "none";
+  $("gateRow").style.display = S.gate ? "flex" : "none";
+}
+
+// ---------------------------------------------------------------- devices
+async function refreshMics() {
+  const sel = $("mic");
+  let devices = await navigator.mediaDevices.enumerateDevices();
+  const inputs = devices.filter((d) => d.kind === "audioinput" && d.deviceId !== "default" && d.deviceId !== "communications");
+  sel.innerHTML = "";
+  sel.append(new Option("System default mic", ""));
+  inputs.forEach((d, i) => sel.append(new Option(d.label || `Microphone ${i + 1}`, d.deviceId)));
+  sel.append(new Option("No microphone", "none"));
+  if (![...sel.options].some((o) => o.value === S.micId)) { S.micId = ""; save(); }
+  sel.value = S.micId;
+}
+
+// ---------------------------------------------------------------- mic test & monitor
+$("testMic").addEventListener("click", async () => {
+  const btn = $("testMic");
+  try {
+    await ensureCtx(); await ctx.resume();
+    if (!mic.stream) await setupMic();
+    const dest = ctx.createMediaStreamDestination();
+    micOut.connect(dest);
+    const mr = new MediaRecorder(dest.stream, { mimeType: "audio/webm;codecs=opus", audioBitsPerSecond: 256000 });
+    const parts = [];
+    mr.ondataavailable = (e) => e.data.size && parts.push(e.data);
+    mr.onstop = () => {
+      micOut.disconnect(dest);
+      const a = $("testAudio");
+      if (a.src) URL.revokeObjectURL(a.src);
+      a.src = URL.createObjectURL(new Blob(parts, { type: "audio/webm" }));
+      a.hidden = false; a.play();
+      btn.disabled = false; btn.textContent = "Test mic (5 s)";
+    };
+    btn.disabled = true;
+    mr.start();
+    for (let s = 5; s > 0; s--) { btn.textContent = `Speak now... ${s}`; await sleep(1000); }
+    mr.stop();
+  } catch (e) { btn.disabled = false; btn.textContent = "Test mic (5 s)"; status("Mic test failed: " + e.message, "err"); }
+});
+
+$("monitor").addEventListener("click", async () => {
+  await ensureCtx(); await ctx.resume();
+  monitorOn = !monitorOn;
+  if (monitorOn) micOut.connect(ctx.destination); else micOut.disconnect(ctx.destination);
+  $("monitor").classList.toggle("on", monitorOn);
+  $("monitor").textContent = monitorOn ? "Stop listening" : "Listen live (headphones)";
+});
+
+// ---------------------------------------------------------------- recording
+function pickFormat() {
+  const mp4 = [
+    'video/mp4;codecs="avc1.640033,mp4a.40.2"',
+    'video/mp4;codecs="avc1.640033,opus"',
+    "video/mp4;codecs=avc1,mp4a.40.2",
+    "video/mp4;codecs=avc1,opus",
+    "video/mp4",
+  ];
+  const webm = ["video/webm;codecs=vp9,opus", "video/webm;codecs=h264,opus", "video/webm;codecs=vp8,opus", "video/webm"];
+  const order = S.format === "mp4" ? [...mp4, ...webm] : [...webm, ...mp4];
+  const mime = order.find((m) => MediaRecorder.isTypeSupported(m));
+  if (!mime) throw new Error("This Chrome cannot record video. Please update Chrome.");
+  return { mime, ext: mime.startsWith("video/mp4") ? "mp4" : "webm" };
+}
+
+function videoBitrate(w, h, fps) {
+  const bpp = S.bitrate === "ultra" ? 0.2 : 0.12; // bits per pixel per frame
+  return Math.round(Math.min(80e6, Math.max(5e6, w * h * fps * bpp)));
+}
+
+async function startRecording() {
+  if (rec) return;
+  const btn = $("startBtn");
+  btn.disabled = true;
+  try {
+    await ensureCtx(); await ctx.resume();
+    if (!mic.stream && S.micId !== "none") await setupMic();
+
+    const [W, H] = QUALITY[S.quality];
+    const fps = Number(S.fps);
+    const display = await navigator.mediaDevices.getDisplayMedia({
+      video: {
+        displaySurface: S.source,
+        // "native": only a ceiling, so Chrome keeps the source's real size (no blurry upscaling)
+        ...(S.quality === "native" ? { width: { max: W }, height: { max: H } } : { width: { ideal: W, max: W }, height: { ideal: H, max: H } }),
+        frameRate: { ideal: fps, max: fps },
+        cursor: "always",
+      },
+      audio: S.sysAudio ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: false } : false,
+      systemAudio: S.sysAudio ? "include" : "exclude",
+      selfBrowserSurface: "exclude",
+      surfaceSwitching: "include",
+      monitorTypeSurfaces: "include",
+      preferCurrentTab: false,
+    });
+
+    const vTrack = display.getVideoTracks()[0];
+    vTrack.contentHint = S.hint;
+    const vs = vTrack.getSettings();
+
+    // Real frame size (getSettings can report the request, the decoded frame is the truth)
+    const pv = $("preview");
+    pv.srcObject = new MediaStream([vTrack]); pv.muted = true; pv.controls = false;
+    pv.removeAttribute("src");
+    await Promise.race([new Promise((r) => (pv.onloadedmetadata = r)), sleep(2000)]);
+    pv.play().catch(() => {});
+    $("empty").hidden = true;
+    const w = pv.videoWidth || vs.width || W, h = pv.videoHeight || vs.height || H, realFps = Math.round(vs.frameRate || fps);
+
+    // Mix: processed mic + tab/system sound
+    const dest = ctx.createMediaStreamDestination();
+    dest.channelCount = 2;
+    if (mic.stream) micOut.connect(dest);
+    let sysNodes = [];
+    const sysTrack = display.getAudioTracks()[0];
+    if (sysTrack) {
+      const sSrc = ctx.createMediaStreamSource(new MediaStream([sysTrack]));
+      const sGain = ctx.createGain(); sGain.gain.value = S.sysVol / 100;
+      sSrc.connect(sGain).connect(dest);
+      sysNodes = [sSrc, sGain];
+    }
+
+    const { mime, ext } = pickFormat();
+    const vbps = videoBitrate(w, h, realFps);
+    const name = `${cleanName(S.baseName)} ${stamp()}.${ext}`;
+
+    // Stream straight to disk (OPFS) while recording
+    const root = await navigator.storage.getDirectory();
+    const fileHandle = await root.getFileHandle(name, { create: true });
+    const writable = await fileHandle.createWritable();
+
+    const mixed = new MediaStream([vTrack, ...dest.stream.getAudioTracks()]);
+    const recorder = new MediaRecorder(mixed, { mimeType: mime, videoBitsPerSecond: vbps, audioBitsPerSecond: 256000 });
+
+    rec = {
+      display, dest, sysNodes, recorder, writable, fileHandle, name, bytes: 0,
+      writeChain: Promise.resolve(), writeError: null,
+      startedAt: 0, pausedAt: 0, pausedTotal: 0, timer: null,
+    };
+
+    recorder.ondataavailable = (e) => {
+      if (!e.data.size) return;
+      rec.bytes += e.data.size;
+      const r = rec;
+      r.writeChain = r.writeChain.then(() => r.writable.write(e.data)).catch((err) => { r.writeError ??= err; });
+    };
+    recorder.onstop = () => finishRecording();
+    recorder.onerror = (e) => { status("Recorder error: " + (e.error?.message || "unknown"), "err"); stopRecording(); };
+    vTrack.addEventListener("ended", () => stopRecording()); // Chrome's "Stop sharing" bar
+
+    const surface = vs.displaySurface || S.source;
+    const surfaceName = { browser: "Tab", monitor: "Entire screen", window: "Window" }[surface] || surface;
+    $("recInfo").textContent =
+      `${surfaceName} · ${w}×${h} @ ${realFps} fps · ${(vbps / 1e6).toFixed(1)} Mbps · ${ext.toUpperCase()}` +
+      ` · mic ${mic.stream ? (S.denoise !== "off" ? "AI clean" : "on") : "off"} · sound ${sysTrack ? "on" : "off"}`;
+    if (S.sysAudio && !sysTrack) status("No tab/computer sound was shared - tick 'Share audio' in Chrome's picker next time.", "err");
+
+    if (S.countdownOn) await countdown(3);
+    if (!rec || vTrack.readyState === "ended") { if (rec) await finishRecording(); return; }
+
+    recorder.start(1000);
+    rec.startedAt = performance.now();
+    rec.timer = setInterval(tick, 250);
+    setRecordingUI(true);
+    if (!$("status").classList.contains("err")) status("● Recording", "rec");
+  } catch (e) {
+    console.error(e);
+    if (rec) await abortRecording();
+    status(e.name === "NotAllowedError" ? "Cancelled - nothing was recorded." : "Could not start: " + e.message, e.name === "NotAllowedError" ? "" : "err");
+    setRecordingUI(false);
+  } finally {
+    btn.disabled = !!rec;
+  }
+}
+
+async function countdown(n) {
+  const el = $("countdown"); el.hidden = false;
+  for (let i = n; i > 0; i--) { el.textContent = i; await sleep(1000); }
+  el.hidden = true;
+}
+
+function tick() {
+  if (!rec) return;
+  const now = rec.pausedAt || performance.now();
+  $("timer").textContent = fmtTime(now - rec.startedAt - rec.pausedTotal);
+  $("recInfo").dataset.size = fmtBytes(rec.bytes);
+  if (rec.writeError) { status("Disk write failed: " + rec.writeError.message, "err"); stopRecording(); }
+}
+
+function togglePause() {
+  if (!rec) return;
+  const r = rec.recorder;
+  if (r.state === "recording") { r.pause(); rec.pausedAt = performance.now(); $("pauseBtn").textContent = "Resume"; status("Paused"); }
+  else if (r.state === "paused") { r.resume(); rec.pausedTotal += performance.now() - rec.pausedAt; rec.pausedAt = 0; $("pauseBtn").textContent = "Pause"; status("● Recording", "rec"); }
+}
+
+function stopRecording() {
+  if (!rec) return;
+  if (rec.recorder.state !== "inactive") rec.recorder.stop(); // -> onstop -> finishRecording
+  else finishRecording();
+}
+
+function releaseCapture(r) {
+  clearInterval(r.timer);
+  r.display.getTracks().forEach((t) => t.stop());
+  try { micOut.disconnect(r.dest); } catch {}
+  r.sysNodes.forEach((n) => { try { n.disconnect(); } catch {} });
+  $("preview").srcObject = null;
+}
+
+async function abortRecording() {
+  const r = rec; rec = null;
+  releaseCapture(r);
+  try { await r.writable.abort(); } catch {}
+  try { await (await navigator.storage.getDirectory()).removeEntry(r.name); } catch {}
+}
+
+let finishing = false;
+async function finishRecording() {
+  if (!rec || finishing) return;
+  finishing = true;
+  const r = rec;
+  try {
+    releaseCapture(r);
+    status("Finishing file...");
+    await r.writeChain;
+    await r.writable.close();
+    rec = null;
+    setRecordingUI(false);
+    if (r.writeError) throw r.writeError;
+    const file = await r.fileHandle.getFile();
+    showPlayback(file);
+    status(`Recorded ${fmtTime(performance.now() - r.startedAt - r.pausedTotal)} · ${fmtBytes(file.size)}`, "ok");
+    await renderPending();
+    await saveRecording(r.name, true);
+  } catch (e) {
+    console.error(e);
+    status("Problem finishing the recording: " + e.message, "err");
+    rec = null; setRecordingUI(false);
+    await renderPending();
+  } finally { finishing = false; }
+}
+
+function showPlayback(file) {
+  const pv = $("preview");
+  if (pv.dataset.url) URL.revokeObjectURL(pv.dataset.url);
+  const url = URL.createObjectURL(file);
+  pv.dataset.url = url;
+  pv.srcObject = null; pv.src = url; pv.muted = false; pv.controls = true;
+  $("empty").hidden = true;
+}
+
+function setRecordingUI(on) {
+  $("startBtn").disabled = on;
+  $("pauseBtn").disabled = !on; $("pauseBtn").textContent = "Pause";
+  $("stopBtn").disabled = !on;
+  // settings that need a rebuild are locked while recording
+  for (const id of ["mic", "denoise", "echo", "chromeNs", "presence", "quality", "fps", "bitrate", "hint", "format", "sysAudio", "testMic"]) $(id).disabled = on;
+  document.querySelectorAll("#sourceSeg button").forEach((b) => (b.disabled = on));
+  if (!on) { $("timer").textContent = "00:00:00"; }
+}
+
+// ---------------------------------------------------------------- saving
+// Recordings live in OPFS until saved. Saved ones are remembered and cleaned up later
+// (not immediately, so the preview keeps playing).
+const SAVED_KEY = "screenrr.saved";
+const savedSet = () => new Set(safeJSONArr(localStorage.getItem(SAVED_KEY)));
+function safeJSONArr(t) { try { const v = JSON.parse(t); return Array.isArray(v) ? v : []; } catch { return []; } }
+function markSaved(name) { const s = savedSet(); s.add(name); localStorage.setItem(SAVED_KEY, JSON.stringify([...s])); }
+
+async function cleanupSaved() {
+  const root = await navigator.storage.getDirectory();
+  const s = savedSet(), keep = [];
+  for (const n of s) {
+    const inUse = $("preview").dataset.name === n;
+    if (inUse) { keep.push(n); continue; }
+    try { await root.removeEntry(n); } catch {}
+  }
+  localStorage.setItem(SAVED_KEY, JSON.stringify(keep));
+}
+
+async function saveRecording(name, auto = false) {
+  const root = await navigator.storage.getDirectory();
+  const file = await (await root.getFileHandle(name)).getFile();
+  $("preview").dataset.name = name;
+  if (S.saveMode === "folder") {
+    const ok = await saveToFolder(file, name, auto);
+    if (ok) return;
+    if (auto) return; // needs a click; the Save buttons in the list handle it
+  }
+  await saveWithDialog(file, name);
+}
+
+function saveWithDialog(file, name) {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    chrome.downloads.download({ url, filename: name, saveAs: true, conflictAction: "uniquify" }, (id) => {
+      if (chrome.runtime.lastError || id === undefined) {
+        URL.revokeObjectURL(url);
+        status("Save cancelled - the recording is kept below, click Save when ready.");
+        resolve(false); return;
+      }
+      const onChange = async (d) => {
+        if (d.id !== id || !d.state) return;
+        if (d.state.current === "complete") {
+          chrome.downloads.onChanged.removeListener(onChange);
+          URL.revokeObjectURL(url);
+          markSaved(name); await renderPending();
+          status("Saved ✓", "ok");
+          showSavedLink(id);
+          resolve(true);
+        } else if (d.state.current === "interrupted") {
+          chrome.downloads.onChanged.removeListener(onChange);
+          URL.revokeObjectURL(url);
+          status("Save cancelled - the recording is kept below, click Save when ready.");
+          resolve(false);
+        }
+      };
+      chrome.downloads.onChanged.addListener(onChange);
+    });
+  });
+}
+
+function showSavedLink(downloadId) {
+  const info = $("recInfo");
+  info.textContent = "";
+  const b = document.createElement("button");
+  b.className = "ghost"; b.textContent = "Show in folder";
+  b.onclick = () => chrome.downloads.show(downloadId);
+  info.append(b);
+}
+
+// ---- fixed folder (File System Access API, handle kept in IndexedDB)
+function idb() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open("screenrr", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("kv");
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  });
+}
+async function kvGet(k) { const db = await idb(); return new Promise((res, rej) => { const q = db.transaction("kv").objectStore("kv").get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); }
+async function kvSet(k, v) { const db = await idb(); return new Promise((res, rej) => { const t = db.transaction("kv", "readwrite"); t.objectStore("kv").put(v, k); t.oncomplete = res; t.onerror = () => rej(t.error); }); }
+
+async function pickFolder() {
+  try {
+    const dir = await window.showDirectoryPicker({ id: "screenrr", mode: "readwrite", startIn: "videos" });
+    await kvSet("dir", dir);
+    S.saveMode = "folder"; save(); paintSave();
+  } catch (e) { if (e.name !== "AbortError") status("Could not use that folder: " + e.message, "err"); }
+}
+
+async function saveToFolder(file, name, auto) {
+  const dir = await kvGet("dir");
+  if (!dir) { status("Choose a folder first (Save section)."); return false; }
+  let perm = await dir.queryPermission({ mode: "readwrite" });
+  if (perm !== "granted") {
+    try { perm = await dir.requestPermission({ mode: "readwrite" }); } catch { perm = "prompt"; }
+  }
+  if (perm !== "granted") {
+    status(auto ? `Click "Save to ${dir.name}" below to allow saving into that folder.` : "Folder permission was not given.");
+    return false;
+  }
+  let finalName = name, n = 2;
+  const [base, ext] = [name.replace(/\.[^.]+$/, ""), name.split(".").pop()];
+  while (await dir.getFileHandle(finalName).then(() => true, () => false)) finalName = `${base} (${n++}).${ext}`;
+  status(`Saving to ${dir.name}...`);
+  const out = await (await dir.getFileHandle(finalName, { create: true })).createWritable();
+  await file.stream().pipeTo(out);
+  markSaved(name); await renderPending();
+  status(`Saved ✓  ${dir.name}/${finalName}`, "ok");
+  return true;
+}
+
+async function paintSave() {
+  document.querySelectorAll("#saveSeg button").forEach((b) => b.classList.toggle("on", b.dataset.v === S.saveMode));
+  const dir = await kvGet("dir").catch(() => null);
+  $("folderRow").style.display = S.saveMode === "folder" ? "flex" : "none";
+  $("folderName").textContent = dir ? `📁 ${dir.name}` : "No folder chosen";
+  $("pickFolder").textContent = dir ? "Change folder" : "Choose folder";
+}
+
+// ---- pending (unsaved) list
+async function renderPending() {
+  const ul = $("pending"); ul.innerHTML = "";
+  const root = await navigator.storage.getDirectory();
+  const saved = savedSet();
+  const dir = await kvGet("dir").catch(() => null);
+  let count = 0;
+  for await (const [name, handle] of root.entries()) {
+    if (handle.kind !== "file" || saved.has(name) || (rec && rec.name === name)) continue;
+    const file = await handle.getFile();
+    if (file.size === 0) { try { await root.removeEntry(name); } catch {} continue; }
+    count++;
+    const li = document.createElement("li");
+    li.innerHTML = `<span class="name"></span><span class="size">${fmtBytes(file.size)}</span>`;
+    li.querySelector(".name").textContent = name;
+    const btn = (label, fn) => { const b = document.createElement("button"); b.textContent = label; b.onclick = fn; li.append(b); return b; };
+    btn("Play", () => { showPlayback(file); $("preview").dataset.name = name; $("preview").play(); });
+    btn("Save as…", () => saveWithDialog(file, name));
+    if (dir) btn(`Save to ${dir.name}`, () => saveToFolder(file, name, false).catch((e) => status(e.message, "err")));
+    btn("Delete", async () => { if (confirm(`Delete "${name}"? It has not been saved.`)) { await root.removeEntry(name); renderPending(); } });
+    ul.append(li);
+  }
+  $("pendingEmpty").hidden = count > 0;
+}
+
+// ---------------------------------------------------------------- misc
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+window.addEventListener("beforeunload", (e) => { if (rec) { e.preventDefault(); e.returnValue = ""; } });
+document.addEventListener("click", () => ctx?.resume(), { capture: true });
+
+// ---------------------------------------------------------------- init
+async function init() {
+  bindSeg("sourceSeg", "source");
+  bindCheck("sysAudio", "sysAudio", () => ($("sysVolRow").style.display = S.sysAudio ? "flex" : "none"));
+  $("sysVolRow").style.display = S.sysAudio ? "flex" : "none";
+  bindRange("sysVol", "sysVol", (v) => v + "%", () => rec?.sysNodes[1]?.gain.setTargetAtTime(S.sysVol / 100, ctx.currentTime, 0.05));
+  bindSelect("quality", "quality"); bindSelect("fps", "fps"); bindSelect("bitrate", "bitrate");
+  bindSelect("hint", "hint"); bindSelect("format", "format");
+
+  const rebuild = () => setupMic().catch((e) => status("Mic error: " + e.message, "err"));
+  bindSelect("mic", "micId", rebuild);
+  bindSelect("denoise", "denoise", rebuild);
+  bindCheck("echo", "echo", rebuild);
+  bindCheck("chromeNs", "chromeNs", rebuild);
+  bindCheck("presence", "presence", rebuild);
+  bindCheck("gate", "gate", applyGate);
+  bindRange("gateThr", "gateThr", (v) => v + " dB", applyGate);
+  bindRange("gain", "gain", (v) => (v > 0 ? "+" : "") + v + " dB", applyGain);
+  paintGateMark();
+
+  $("baseName").value = S.baseName;
+  $("baseName").addEventListener("input", () => { S.baseName = $("baseName").value; save(); });
+  $("saveSeg").addEventListener("click", async (e) => {
+    const b = e.target.closest("button"); if (!b) return;
+    S.saveMode = b.dataset.v; save();
+    if (S.saveMode === "folder" && !(await kvGet("dir").catch(() => null))) await pickFolder();
+    paintSave(); renderPending();
+  });
+  $("pickFolder").addEventListener("click", async () => { await pickFolder(); renderPending(); });
+  paintSave();
+
+  bindCheck("countdownOn", "countdownOn");
+  $("startBtn").addEventListener("click", startRecording);
+  $("pauseBtn").addEventListener("click", togglePause);
+  $("stopBtn").addEventListener("click", stopRecording);
+
+  navigator.mediaDevices.addEventListener("devicechange", () => refreshMics());
+  meterLoop();
+
+  await cleanupSaved().catch(() => {});
+  await renderPending().catch((e) => console.error(e));
+
+  try {
+    // Ask for mic permission once so device names show up, then build the clean chain.
+    const probe = await navigator.mediaDevices.getUserMedia({ audio: true });
+    probe.getTracks().forEach((t) => t.stop());
+    await refreshMics();
+    await setupMic();
+    status("Ready");
+  } catch (e) {
+    await refreshMics().catch(() => {});
+    status("Microphone blocked - allow it from the 🔒 icon in the address bar, then reload.", "err");
+  }
+}
+
+init();
