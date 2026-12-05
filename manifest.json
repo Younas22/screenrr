@@ -2,10 +2,11 @@
   "manifest_version": 3,
   "name": "Screenrr - Clear Screen Recorder",
   "short_name": "Screenrr",
-  "version": "1.0.0",
-  "description": "Record a tab, a window or the entire screen with your chosen mic. High quality video and AI noise removal while you record.",
+  "version": "1.1.0",
+  "description": "Record a tab, a window or the entire screen with your chosen mic. AI noise removal, on-screen controls, drawing, zoom and click effects.",
   "minimum_chrome_version": "116",
-  "permissions": ["downloads"],
+  "permissions": ["downloads", "storage", "scripting", "tabCapture", "desktopCapture", "activeTab"],
+  "host_permissions": ["<all_urls>"],
   "action": {
     "default_title": "Open Screenrr",
     "default_icon": {
@@ -21,6 +22,31 @@
   },
   "background": {
     "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "commands": {
+    "toggle-record": {
+      "suggested_key": { "default": "Alt+S" },
+      "description": "Start / stop recording"
+    },
+    "toggle-pause": {
+      "suggested_key": { "default": "Alt+P" },
+      "description": "Pause / resume recording"
+    },
+    "toggle-draw": {
+      "suggested_key": { "default": "Alt+H" },
+      "description": "Pen / highlighter on or off"
+    },
+    "toggle-zoom": {
+      "suggested_key": { "default": "Alt+M" },
+      "description": "Zoom into an area / zoom out"
+    }
   },
   "content_security_policy": {
     "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"

@@ -120,6 +120,22 @@
       </div>
 
       <div class="card">
+        <h2>On-screen tools &amp; shortcuts</h2>
+        <label class="row check"><input type="checkbox" id="fxToolbar" /> Show control bar (timer, pause, stop, pen, zoom) on every tab</label>
+        <label class="row check"><input type="checkbox" id="fxHalo" /> Highlight the mouse cursor</label>
+        <label class="row check"><input type="checkbox" id="fxClicks" /> Show mouse clicks (ripple)</label>
+        <table class="keys">
+          <tr><td><kbd data-cmd="toggle-record">Alt+S</kbd></td><td>Start / stop recording. In "Specific tab" mode it records the tab you are on.</td></tr>
+          <tr><td><kbd data-cmd="toggle-pause">Alt+P</kbd></td><td>Pause / resume</td></tr>
+          <tr><td><kbd data-cmd="toggle-draw">Alt+H</kbd></td><td>Pen on/off (highlighter, box, arrow and colours in the bar)</td></tr>
+          <tr><td><kbd data-cmd="toggle-zoom">Alt+M</kbd></td><td>Zoom: drag a box over the area (or click for 2×). Press again or Esc to zoom out</td></tr>
+          <tr><td><kbd>Esc</kbd> <kbd>C</kbd> <kbd>Ctrl+Z</kbd></td><td>Stop drawing · clear drawing · undo last line</td></tr>
+        </table>
+        <div class="btns"><button id="editKeys" class="ghost">Change shortcuts</button></div>
+        <div class="hint">Drawing, zoom and mouse effects work on normal web pages (not on chrome:// pages or the Chrome Web Store).</div>
+      </div>
+
+      <div class="card">
         <h2>Recordings not saved yet</h2>
         <ul id="pending" class="pending"></ul>
         <div class="hint" id="pendingEmpty">Nothing waiting. Recordings are kept safely here until you save them.</div>

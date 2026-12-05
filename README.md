@@ -16,6 +16,13 @@ aur recording ke **dauran hi** awaaz se traffic, horn, fan ka noise AI se saaf k
 - **Video quality:** Native / 4K / 2K / 1080p / 720p, 30 ya 60 fps, High / Ultra bitrate, "Sharp text" ya "Motion" mode
 - **Format:** MP4 (H.264) – na chale to WebM (VP9)
 - **Save:** har dafa "Save As" dialog (folder aur naam khud chunein), ya ek fixed folder chun lein
+- **Har tab par control bar:** recording ke dauran jis tab par bhi jayein, neeche ek chhoti bar aati hai jis mein timer (kitne minute record hue), Pause/Resume, Stop, pen tools aur zoom hain. Bar ko drag karke kahin bhi rakh sakte hain, "–" se chhota kar sakte hain. Toolbar icon par bhi **REC** badge dikhta hai.
+- **Shortcuts:** `Alt+S` start/stop, `Alt+P` pause/resume, `Alt+H` pen, `Alt+M` zoom (badalne ke liye: `chrome://extensions/shortcuts`)
+  - "Specific tab" mode mein `Alt+S` usi tab ko foran record karta hai jis par aap hain (picker nahi aata)
+  - "Entire screen" / "Window" mode mein `Alt+S` Chrome ka picker kholta hai
+- **Mouse effects:** cursor ke gird peela highlight aur har click par ripple (left = neela, right = laal)
+- **Zoom:** `Alt+M` ya bar ka 🔍 – jis hisse par zoom karna ho us par box banayein (ya sirf click = 2×). Wapas: `Alt+M` ya `Esc`
+- **Pen / highlight:** pen, highlighter, box, arrow – 4 rang, `Ctrl+Z` undo, `C` clear, `Esc` band
 - **Safe:** recording seedha disk par likhi jaati hai (RAM nahi bharti, lambi recordings theek). Agar save cancel ho jaye ya tab band ho jaye, recording "Recordings not saved yet" list mein mehfooz rehti hai.
 
 ## Install (Developer mode)
@@ -34,6 +41,12 @@ aur recording ke **dauran hi** awaaz se traffic, horn, fan ka noise AI se saaf k
 4. Chrome ke picker mein tab/screen chunein (awaaz chahiye to **"Share tab audio" / "Share system audio"** ON rakhein)
 5. **Stop** → Save dialog mein jagah aur naam chunein
 
+## Note
+
+- Control bar, drawing, zoom aur mouse effects web page ke upar bante hain, is liye yeh recording mein nazar aate hain (yahi maqsad hai). Ye `chrome://` pages, Chrome Web Store aur PDF viewer par kaam nahi karte.
+- "Entire screen" recording mein ye effects sirf Chrome ke andar wale pages par aate hain, dusri apps par nahi.
+- Extension install/update karne ke baad pehle se khule tabs mein overlay khud lag jata hai; agar kisi tab mein na aaye to us tab ko ek dafa refresh kar lein.
+
 ## Behtareen awaaz ke liye tips
 
 - Mic munh ke qareeb rakhein (10–20 cm). Jitna qareeb mic, utni saaf awaaz – AI ko kam kaam karna padta hai.
@@ -43,7 +56,7 @@ aur recording ke **dauran hi** awaaz se traffic, horn, fan ka noise AI se saaf k
 
 ## Technical notes
 
-- Manifest V3, sirf `downloads` permission. Koi server nahi, sab kuch aap ke computer par process hota hai.
+- Manifest V3. Permissions: downloads, storage, scripting, tabCapture, desktopCapture, activeTab, aur sab sites (overlay ke liye). Koi server nahi, sab kuch aap ke computer par process hota hai.
 - Noise suppression: [`@sapphi-red/web-noise-suppressor`](https://github.com/sapphi-red/web-noise-suppressor) (MIT) – GTCRN aur RNNoise WASM, `vendor/` mein.
 - MP4 audio: Chrome jahan AAC support kare wahan AAC, warna Opus (256 kbps).
 - Chrome 116+ chahiye.

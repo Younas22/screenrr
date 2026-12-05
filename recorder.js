@@ -17,9 +17,17 @@ const DEFAULTS = {
   micId: "", denoise: "gtcrn", gate: true, gateThr: -50, gain: 4,
   echo: false, chromeNs: false, presence: true,
   baseName: "Recording", saveMode: "ask", countdownOn: true,
+  fxToolbar: true, fxHalo: true, fxClicks: true,
 };
 const S = { ...DEFAULTS, ...safeJSON(localStorage.getItem("screenrr.settings")) };
-function save() { localStorage.setItem("screenrr.settings", JSON.stringify(S)); }
+function save() {
+  localStorage.setItem("screenrr.settings", JSON.stringify(S));
+  // the service worker and the on-page overlay read these
+  chrome.storage.local.set({
+    "screenrr.source": S.source, "screenrr.sysAudio": S.sysAudio,
+    "screenrr.fx": { toolbar: S.fxToolbar, halo: S.fxHalo, clicks: S.fxClicks },
+  });
+}
 function safeJSON(t) { try { return JSON.parse(t) || {}; } catch { return {}; } }
 
 const QUALITY = {
@@ -279,7 +287,32 @@ function videoBitrate(w, h, fps) {
   return Math.round(Math.min(80e6, Math.max(5e6, w * h * fps * bpp)));
 }
 
-async function startRecording() {
+// Tell the overlay in every tab (and the badge) what is going on
+function publish(state, extra = {}) {
+  const v = { state, ...extra };
+  if (rec && (state === "recording" || state === "paused")) {
+    Object.assign(v, { startedAt: rec.startedAt, pausedTotal: rec.pausedTotal, pausedAt: rec.pausedAt || 0 });
+  }
+  chrome.storage.local.set({ "screenrr.rec": v });
+}
+
+// ext = { kind: "tab" | "desktop", streamId, audio } when started from the Alt+S shortcut
+async function acquireFromStreamId(ext) {
+  const [W, H] = QUALITY[S.quality];
+  const fps = Number(S.fps);
+  const src = ext.kind === "tab" ? "tab" : "desktop";
+  const video = { mandatory: { chromeMediaSource: src, chromeMediaSourceId: ext.streamId, maxWidth: W, maxHeight: H, maxFrameRate: fps } };
+  const wantAudio = S.sysAudio && (ext.kind === "tab" || ext.audio);
+  const audio = wantAudio ? { mandatory: { chromeMediaSource: src, chromeMediaSourceId: ext.streamId } } : false;
+  try {
+    return await navigator.mediaDevices.getUserMedia({ video, audio });
+  } catch (e) {
+    if (audio) return await navigator.mediaDevices.getUserMedia({ video, audio: false });
+    throw e;
+  }
+}
+
+async function startRecording(ext = null) {
   if (rec) return;
   const btn = $("startBtn");
   btn.disabled = true;
@@ -289,7 +322,7 @@ async function startRecording() {
 
     const [W, H] = QUALITY[S.quality];
     const fps = Number(S.fps);
-    const display = await navigator.mediaDevices.getDisplayMedia({
+    const display = ext ? await acquireFromStreamId(ext) : await navigator.mediaDevices.getDisplayMedia({
       video: {
         displaySurface: S.source,
         // "native": only a ceiling, so Chrome keeps the source's real size (no blurry upscaling)
@@ -329,11 +362,13 @@ async function startRecording() {
       const sGain = ctx.createGain(); sGain.gain.value = S.sysVol / 100;
       sSrc.connect(sGain).connect(dest);
       sysNodes = [sSrc, sGain];
+      // Chrome mutes a tab recorded via the shortcut - play its sound back so you can still hear it
+      if (ext?.kind === "tab") sSrc.connect(ctx.destination);
     }
 
-    const { mime, ext } = pickFormat();
+    const { mime, ext: fileExt } = pickFormat();
     const vbps = videoBitrate(w, h, realFps);
-    const name = `${cleanName(S.baseName)} ${stamp()}.${ext}`;
+    const name = `${cleanName(S.baseName)} ${stamp()}.${fileExt}`;
 
     // Stream straight to disk (OPFS) while recording
     const root = await navigator.storage.getDirectory();
@@ -359,24 +394,27 @@ async function startRecording() {
     recorder.onerror = (e) => { status("Recorder error: " + (e.error?.message || "unknown"), "err"); stopRecording(); };
     vTrack.addEventListener("ended", () => stopRecording()); // Chrome's "Stop sharing" bar
 
-    const surface = vs.displaySurface || S.source;
+    const surface = ext ? (ext.kind === "tab" ? "browser" : vs.displaySurface || "monitor") : vs.displaySurface || S.source;
     const surfaceName = { browser: "Tab", monitor: "Entire screen", window: "Window" }[surface] || surface;
     $("recInfo").textContent =
-      `${surfaceName} · ${w}×${h} @ ${realFps} fps · ${(vbps / 1e6).toFixed(1)} Mbps · ${ext.toUpperCase()}` +
+      `${surfaceName} · ${w}×${h} @ ${realFps} fps · ${(vbps / 1e6).toFixed(1)} Mbps · ${fileExt.toUpperCase()}` +
       ` · mic ${mic.stream ? (S.denoise !== "off" ? "AI clean" : "on") : "off"} · sound ${sysTrack ? "on" : "off"}`;
     if (S.sysAudio && !sysTrack) status("No tab/computer sound was shared - tick 'Share audio' in Chrome's picker next time.", "err");
 
-    if (S.countdownOn) await countdown(3);
+    if (ctx.state !== "running") status("Audio engine is paused by Chrome - click anywhere on this page once, then record again.", "err");
+    if (S.countdownOn) { publish("countdown", { until: Date.now() + 3000 }); await countdown(3); }
     if (!rec || vTrack.readyState === "ended") { if (rec) await finishRecording(); return; }
 
     recorder.start(1000);
-    rec.startedAt = performance.now();
+    rec.startedAt = Date.now();
     rec.timer = setInterval(tick, 250);
+    publish("recording");
     setRecordingUI(true);
     if (!$("status").classList.contains("err")) status("● Recording", "rec");
   } catch (e) {
     console.error(e);
     if (rec) await abortRecording();
+    publish("idle");
     status(e.name === "NotAllowedError" ? "Cancelled - nothing was recorded." : "Could not start: " + e.message, e.name === "NotAllowedError" ? "" : "err");
     setRecordingUI(false);
   } finally {
@@ -392,8 +430,10 @@ async function countdown(n) {
 
 function tick() {
   if (!rec) return;
-  const now = rec.pausedAt || performance.now();
-  $("timer").textContent = fmtTime(now - rec.startedAt - rec.pausedTotal);
+  const now = rec.pausedAt || Date.now();
+  const t = fmtTime(now - rec.startedAt - rec.pausedTotal);
+  $("timer").textContent = t;
+  document.title = (rec.pausedAt ? "❚❚ " : "● ") + t + " · Screenrr";
   $("recInfo").dataset.size = fmtBytes(rec.bytes);
   if (rec.writeError) { status("Disk write failed: " + rec.writeError.message, "err"); stopRecording(); }
 }
@@ -401,8 +441,9 @@ function tick() {
 function togglePause() {
   if (!rec) return;
   const r = rec.recorder;
-  if (r.state === "recording") { r.pause(); rec.pausedAt = performance.now(); $("pauseBtn").textContent = "Resume"; status("Paused"); }
-  else if (r.state === "paused") { r.resume(); rec.pausedTotal += performance.now() - rec.pausedAt; rec.pausedAt = 0; $("pauseBtn").textContent = "Pause"; status("● Recording", "rec"); }
+  if (r.state === "recording") { r.pause(); rec.pausedAt = Date.now(); $("pauseBtn").textContent = "Resume"; status("Paused"); publish("paused"); }
+  else if (r.state === "paused") { r.resume(); rec.pausedTotal += Date.now() - rec.pausedAt; rec.pausedAt = 0; $("pauseBtn").textContent = "Pause"; status("● Recording", "rec"); publish("recording"); }
+  tick();
 }
 
 function stopRecording() {
@@ -413,6 +454,8 @@ function stopRecording() {
 
 function releaseCapture(r) {
   clearInterval(r.timer);
+  publish("idle");
+  document.title = "Screenrr - Clear Screen Recorder";
   r.display.getTracks().forEach((t) => t.stop());
   try { micOut.disconnect(r.dest); } catch {}
   r.sysNodes.forEach((n) => { try { n.disconnect(); } catch {} });
@@ -441,7 +484,8 @@ async function finishRecording() {
     if (r.writeError) throw r.writeError;
     const file = await r.fileHandle.getFile();
     showPlayback(file);
-    status(`Recorded ${fmtTime(performance.now() - r.startedAt - r.pausedTotal)} · ${fmtBytes(file.size)}`, "ok");
+    const dur = (r.pausedAt || Date.now()) - r.startedAt - r.pausedTotal;
+    status(`Recorded ${fmtTime(dur)} · ${fmtBytes(file.size)}`, "ok");
     await renderPending();
     await saveRecording(r.name, true);
   } catch (e) {
@@ -622,6 +666,14 @@ window.addEventListener("beforeunload", (e) => { if (rec) { e.preventDefault(); 
 document.addEventListener("click", () => ctx?.resume(), { capture: true });
 
 // ---------------------------------------------------------------- init
+async function paintShortcuts() {
+  const cmds = await chrome.commands.getAll();
+  for (const c of cmds) {
+    const el = document.querySelector(`[data-cmd="${c.name}"]`);
+    if (el) { el.textContent = c.shortcut || "not set"; el.classList.toggle("unset", !c.shortcut); }
+  }
+}
+
 async function init() {
   bindSeg("sourceSeg", "source");
   bindCheck("sysAudio", "sysAudio", () => ($("sysVolRow").style.display = S.sysAudio ? "flex" : "none"));
@@ -653,7 +705,13 @@ async function init() {
   paintSave();
 
   bindCheck("countdownOn", "countdownOn");
-  $("startBtn").addEventListener("click", startRecording);
+  bindCheck("fxToolbar", "fxToolbar"); bindCheck("fxHalo", "fxHalo"); bindCheck("fxClicks", "fxClicks");
+  $("editKeys").addEventListener("click", () => chrome.tabs.create({ url: "chrome://extensions/shortcuts" }));
+  paintShortcuts();
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) paintShortcuts(); });
+  save();
+  if (!rec) publish("idle");
+  $("startBtn").addEventListener("click", () => startRecording());
   $("pauseBtn").addEventListener("click", togglePause);
   $("stopBtn").addEventListener("click", stopRecording);
 
@@ -676,4 +734,14 @@ async function init() {
   }
 }
 
-init();
+// Messages from the on-page control bar and the keyboard shortcuts
+chrome.runtime.onMessage.addListener((msg) => {
+  if (msg?.type === "control") {
+    if (msg.action === "stop") stopRecording();
+    else if (msg.action === "toggle-pause") togglePause();
+  } else if (msg?.type === "start") {
+    startRecording(msg);
+  }
+});
+
+init().finally(() => chrome.runtime.sendMessage({ type: "recorder-ready" }).catch(() => {}));

@@ -71,3 +71,9 @@ button.stop { background: #e7ecf3; color: #111; border-color: #e7ecf3; }
 .pending li .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pending li .size { color: var(--muted); font-size: 12px; }
 .pending li button { padding: 6px 10px; font-size: 12px; }
+
+.keys { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 13px; }
+.keys td { padding: 6px 4px; border-top: 1px solid var(--line); vertical-align: top; color: var(--muted); }
+.keys td:first-child { white-space: nowrap; width: 1%; padding-right: 12px; }
+kbd { display: inline-block; background: #0e1420; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 6px; padding: 2px 7px; color: var(--text); font: 600 12px ui-monospace, monospace; }
+kbd.unset { color: #fca5a5; }
