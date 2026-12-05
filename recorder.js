@@ -396,6 +396,7 @@ async function startRecording(ext = null) {
     rec.timer = setInterval(tick, 250);
     chrome.storage.local.set({ "screenrr.barHidden": false });
     publish("recording");
+    injectOverlayEverywhere();
     setRecordingUI(true);
     if (!$("status").classList.contains("err")) status("● Recording", "rec");
   } catch (e) {
@@ -407,6 +408,14 @@ async function startRecording(ext = null) {
   } finally {
     btn.disabled = !!rec;
   }
+}
+
+// Make sure every open tab has a working copy of the control bar (e.g. tabs opened before an update)
+async function injectOverlayEverywhere() {
+  try {
+    const tabs = await chrome.tabs.query({ url: ["http://*/*", "https://*/*", "file:///*"] });
+    for (const t of tabs) chrome.scripting.executeScript({ target: { tabId: t.id }, files: ["content.js"] }).catch(() => {});
+  } catch {}
 }
 
 // A "segment" = one output file + one MediaRecorder on the same captured streams.

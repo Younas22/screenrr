@@ -56,7 +56,8 @@ aur recording ke **dauran hi** awaaz se traffic, horn, fan ka noise AI se saaf k
 
 - Control bar, drawing, zoom aur mouse effects web page ke upar bante hain, is liye yeh recording mein nazar aate hain (yahi maqsad hai). Ye `chrome://` pages, Chrome Web Store aur PDF viewer par kaam nahi karte.
 - "Entire screen" recording mein ye effects sirf Chrome ke andar wale pages par aate hain, dusri apps par nahi.
-- Extension install/update karne ke baad pehle se khule tabs mein overlay khud lag jata hai; agar kisi tab mein na aaye to us tab ko ek dafa refresh kar lein.
+- Extension install/update/reload karne ke baad pehle se khule tabs mein control bar khud theek ho jati hai (recording start hote hi har tab mein dobara lagti hai). Phir bhi kisi tab mein na aaye to us tab ko ek dafa refresh kar lein.
+- Bar chhupa di ho to `Alt+B` se wapas aati hai, aur har nayi recording par khud dikhai deti hai.
 
 ## Behtareen awaaz ke liye tips
 

@@ -4,9 +4,23 @@
 // - pen / highlighter / box / arrow drawing on top of the page
 // - zoom into any area of the page (drag a box, or click for 2x)
 (() => {
-  if (window.__screenrrOverlay) return;
-  window.__screenrrOverlay = true;
   if (window.top !== window) return; // top frame only
+
+  // After the extension is reloaded/updated, the old copy of this script stays in the page but is
+  // cut off from the extension ("orphaned") - it can no longer see recording state, so the bar never
+  // shows. Detect that, remove the old copy, and take over.
+  const prev = window.__screenrrOverlay;
+  if (prev && typeof prev.alive === "function" && prev.alive()) return; // a working copy is already here
+  try { prev?.destroy?.(); } catch {}
+  // An orphaned copy may keep putting its own (dead) overlay back - park those hidden instead of
+  // removing them, so the two copies never fight over the page.
+  const hideForeign = () => document.querySelectorAll("screenrr-overlay").forEach((el) => {
+    if (el !== host) el.style.setProperty("display", "none", "important");
+  });
+
+  const life = new AbortController();
+  const on = (target, type, fn, opts = {}) => target.addEventListener(type, fn, { ...(typeof opts === "boolean" ? { capture: opts } : opts), signal: life.signal });
+  const alive = () => { try { return !!chrome.runtime?.id; } catch { return false; } };
 
   const REC_KEY = "screenrr.rec", FX_KEY = "screenrr.fx", POS_KEY = "screenrr.barPos", HIDE_KEY = "screenrr.barHidden";
   let barHidden = false;
@@ -18,6 +32,7 @@
   const host = document.createElement("screenrr-overlay");
   host.style.cssText = "all:initial;position:fixed;inset:0;z-index:2147483647;pointer-events:none;display:block;";
   const root = host.attachShadow({ mode: "closed" });
+  hideForeign();
   root.innerHTML = `
 <style>
   :host { all: initial; }
@@ -98,12 +113,22 @@
   const ICON_PLAY = '<svg viewBox="0 0 24 24"><path d="M7 5v14l12-7z" fill="currentColor"/></svg>';
 
   function mounted() { return host.isConnected; }
-  function mount() { if (!mounted()) (document.documentElement || document.body).appendChild(host); resizeCanvas(); }
+  function mount() {
+    if (!mounted()) (document.documentElement || document.body).appendChild(host);
+    host.style.setProperty("display", "block", "important");
+    hideForeign();
+    resizeCanvas();
+  }
   function maybeUnmount() {
     if (rec.state === "idle" && !tool && !zoomMode && !zoomed && strokes.length === 0 && mounted()) host.remove();
   }
   // Some single-page apps wipe <html> children; put the overlay back if needed
-  new MutationObserver(() => { if (needOverlay() && !mounted()) mount(); }).observe(document.documentElement, { childList: true });
+  const mo = new MutationObserver(() => {
+    if (!alive()) { destroy(); return; }   // we were orphaned: step aside
+    hideForeign();
+    if (needOverlay() && !mounted()) mount();
+  });
+  mo.observe(document.documentElement, { childList: true });
   function needOverlay() { return rec.state !== "idle" || tool || zoomMode || zoomed || strokes.length > 0; }
 
   // ---------------------------------------------------------------- recording state -> bar
@@ -189,9 +214,9 @@
     halo.style.display = on ? "block" : "none";
     if (on) halo.style.transform = `translate(${mouse.x}px, ${mouse.y}px)`;
   }
-  addEventListener("pointermove", (e) => { mouse = { x: e.clientX, y: e.clientY, inside: true }; if (fx.halo && rec.state !== "idle") updateHalo(); }, { capture: true, passive: true });
-  document.addEventListener("mouseleave", () => { mouse.inside = false; updateHalo(); });
-  addEventListener("pointerdown", (e) => {
+  on(window, "pointermove", (e) => { mouse = { x: e.clientX, y: e.clientY, inside: true }; if (fx.halo && rec.state !== "idle") updateHalo(); }, { capture: true, passive: true });
+  on(document, "mouseleave", () => { mouse.inside = false; updateHalo(); });
+  on(window, "pointerdown", (e) => {
     if (rec.state !== "recording" && rec.state !== "paused") return;
     halo.classList.add("down");
     if (!fx.clicks) return;
@@ -201,7 +226,7 @@
     $("fx").appendChild(r);
     setTimeout(() => r.remove(), 600);
   }, { capture: true, passive: true });
-  addEventListener("pointerup", () => halo.classList.remove("down"), { capture: true, passive: true });
+  on(window, "pointerup", () => halo.classList.remove("down"), { capture: true, passive: true });
 
   // ---------------------------------------------------------------- drawing
   let tool = null, color = "#ef4444", strokes = [], current = null;
@@ -211,7 +236,7 @@
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     redraw();
   }
-  addEventListener("resize", () => { if (mounted()) { resizeCanvas(); applyBarPos(); } });
+  on(window, "resize", () => { if (mounted()) { resizeCanvas(); applyBarPos(); } });
 
   function setTool(t) {
     tool = t;
@@ -346,7 +371,7 @@
   }
 
   // ---------------------------------------------------------------- keys (only while a tool is active)
-  addEventListener("keydown", (e) => {
+  on(window, "keydown", (e) => {
     if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (e.code === "KeyH" || e.code === "KeyM")) {
       if (e.code === "KeyH") setTool(tool ? null : "pen"); else (zoomMode ? exitZoomMode() : enterZoomMode());
       e.preventDefault(); e.stopPropagation(); return;
@@ -362,13 +387,14 @@
   }, true);
 
   // ---------------------------------------------------------------- messages & storage
-  chrome.runtime.onMessage.addListener((msg) => {
+  const onMsg = (msg) => {
     if (msg?.type === "toast") { toast(msg.text); return; }
     if (msg?.type !== "tool") return;
     if (msg.action === "toggle-draw") setTool(tool ? null : "pen");
     if (msg.action === "toggle-zoom") (zoomMode ? exitZoomMode() : enterZoomMode());
-  });
-  chrome.storage.onChanged.addListener((ch, area) => {
+  };
+  chrome.runtime.onMessage.addListener(onMsg);
+  const onStore = (ch, area) => {
     if (area !== "local") return;
     if (ch[FX_KEY]) fx = { ...fx, ...(ch[FX_KEY].newValue || {}) };
     if (ch[POS_KEY]) barPos = ch[POS_KEY].newValue || null;
@@ -379,7 +405,20 @@
       if (rec.state === "idle" && was !== "idle") { setTool(null); if (zoomed) zoomOut(); exitZoomMode(); strokes = []; redraw(); }
     }
     if (ch[FX_KEY] || ch[POS_KEY] || ch[REC_KEY] || ch[HIDE_KEY]) renderRec();
-  });
+  };
+  chrome.storage.onChanged.addListener(onStore);
+
+  function destroy() {
+    life.abort(); mo.disconnect();
+    clearInterval(tickTimer); clearInterval(renderRec.cdTimer);
+    try { if (zoomed && document.body) { document.body.style.transform = saved?.transform || ""; document.body.style.transformOrigin = saved?.origin || ""; document.body.style.transition = saved?.transition || ""; } } catch {}
+    try { chrome.runtime.onMessage.removeListener(onMsg); chrome.storage.onChanged.removeListener(onStore); } catch {}
+    host.remove();
+  }
+  window.__screenrrOverlay = { alive, destroy };
+  // If this copy gets orphaned later, clean up as soon as we notice
+  const orphanCheck = setInterval(() => { if (!alive()) { clearInterval(orphanCheck); destroy(); } }, 3000);
+
   chrome.storage.local.get([REC_KEY, FX_KEY, POS_KEY, HIDE_KEY]).then((v) => {
     rec = v[REC_KEY] || rec; fx = { ...fx, ...(v[FX_KEY] || {}) }; barPos = v[POS_KEY] || null; barHidden = !!v[HIDE_KEY];
     renderRec();
