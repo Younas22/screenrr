@@ -146,9 +146,19 @@ function seekFromEvent(e) {
 
 // ------------------------------------------------------------------ audio waveform
 const WAVE_BUCKETS = 4000;
-async function makeWave(file) {
+async function makeWave(file, levels) {
   st.peaks = null; drawWave();
-  if (file.size > 1.2e9) { st.waveNote = "Recording too large to draw sound"; drawWave(); return; }
+  // Fast path: loudness measured while recording (20 values per second) - no need to read the file
+  if (levels && levels.length > 5) {
+    const peaks = Float32Array.from(levels);
+    let max = 0; for (const p of peaks) if (p > max) max = p;
+    const k = max > 0 ? 0.95 / max : 1;
+    for (let i = 0; i < peaks.length; i++) peaks[i] *= k;
+    st.peaks = peaks; st.peakDur = Math.min(st.dur, peaks.length / 20) || st.dur;
+    drawWave(); return;
+  }
+  // Slow path (old or recovered recordings): decode the audio - only for files that fit in memory
+  if (file.size > 400e6) { st.waveNote = "Sound map is only shown for recordings made with this version"; drawWave(); return; }
   try {
     const buf = await file.arrayBuffer();
     if (!st) return;
@@ -384,7 +394,7 @@ export async function openEditor(opts) {
   previewLoop();
   document.addEventListener("keydown", onKey, true);
   makeThumbs(url, dur);
-  makeWave(opts.file);
+  makeWave(opts.file, opts.levels);
 }
 
 // ------------------------------------------------------------------ wiring (once)

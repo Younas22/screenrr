@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Screenrr - Clear Screen Recorder",
   "short_name": "Screenrr",
-  "version": "1.3.2",
+  "version": "1.4.0",
   "description": "Record a tab, a window or the entire screen with your chosen mic. AI noise removal, on-screen controls, drawing, zoom and click effects.",
   "minimum_chrome_version": "116",
   "permissions": [

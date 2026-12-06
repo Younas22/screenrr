@@ -76,6 +76,8 @@ chrome.tabs.onRemoved.addListener(async () => {
   const rec = await getRec();
   if (rec.state !== "idle" && (await findRecorderTab()) == null) {
     chrome.storage.local.set({ [REC_KEY]: { state: "idle" } });
+    // The recorder tab was closed mid-recording: open it again so the recovered video is right there
+    chrome.tabs.create({ url: RECORDER_URL, active: true });
   }
 });
 

@@ -34,7 +34,9 @@ aur recording ke **dauran hi** awaaz se traffic, horn, fan ka noise AI se saaf k
   - "Save edited video" se nayi file banti hai (export mein taqreeban utna waqt lagta hai jitni lambi final video hai – tab khula rakhein)
   - "Not saved yet" list mein har recording par "✂ Edit" button bhi hai. Editor nahi chahiye to Save section mein "After recording: Save right away" chun lein
   - Keys: Space play/pause, S cut, Delete remove, Ctrl+Z undo, ← → aage/peeche, F full screen
-- **Safe:** recording seedha disk par likhi jaati hai (RAM nahi bharti, lambi recordings theek). Agar save cancel ho jaye ya tab band ho jaye, recording "Recordings not saved yet" list mein mehfooz rehti hai.
+- **Video kabhi zaya nahi hoti:** recording har second seedha asli file mein likhi jati hai (koi aarzi file nahi). Recording ke dauran tab band ho jaye, Chrome crash ho ya PC band ho jaye – us waqt tak ki video bachi rehti hai. Recorder page khud dobara khul jata hai aur video "Not saved yet" list mein **recovered** ke saath milti hai.
+- **Band karne se pehle poochta hai:** recording ya editing ke dauran recorder tab band karein to Chrome "Leave site?" pooch leta hai.
+- **Lambi recordings:** 20+ minute ki recordings test ki gayi hain (22 min par bhi page tez, Pause/Resume theek). Agar kabhi recorder atak jaye to page khud bata deta hai, aur Stop se tab tak ki video mehfooz rehti hai. Editor ki awaaz wali lehrein recording ke dauran hi ban jati hain, is liye lambi video par bhi editor foran khulta hai.
 
 ## Install (Developer mode)
 

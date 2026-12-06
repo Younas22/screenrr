@@ -356,14 +356,20 @@ async function startRecording(ext = null) {
     // Mix: processed mic + tab/system sound
     const dest = ctx.createMediaStreamDestination();
     dest.channelCount = 2;
-    if (mic.stream) micOut.connect(dest);
-    let sysNodes = [];
+    const mix = ctx.createGain();
+    mix.connect(dest);
+    // loudness map for the editor's waveform (measured live, on the audio thread)
+    const tap = new AudioWorkletNode(ctx, "level-tap", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
+    mix.connect(tap); tap.connect(ctx.destination); // outputs silence; connection keeps it running
+    if (mic.stream) micOut.connect(mix);
+    let sysNodes = [mix, tap], sysGain = null;
     const sysTrack = display.getAudioTracks()[0];
     if (sysTrack) {
       const sSrc = ctx.createMediaStreamSource(new MediaStream([sysTrack]));
       const sGain = ctx.createGain(); sGain.gain.value = S.sysVol / 100;
-      sSrc.connect(sGain).connect(dest);
-      sysNodes = [sSrc, sGain];
+      sSrc.connect(sGain).connect(mix);
+      sysNodes.push(sSrc, sGain);
+      sysGain = sGain;
       // Chrome mutes a tab recorded via the shortcut - play its sound back so you can still hear it
       if (ext?.kind === "tab") sSrc.connect(ctx.destination);
     }
@@ -373,7 +379,7 @@ async function startRecording(ext = null) {
     const mixed = new MediaStream([vTrack, ...dest.stream.getAudioTracks()]);
 
     rec = {
-      display, dest, sysNodes, mixed, mime, fileExt, vbps, surface,
+      display, dest, mix, tap, levels: [], sysNodes, sysGain, mixed, mime, fileExt, vbps, surface,
       recorder: null, writable: null, fileHandle: null, name: "", bytes: 0,
       writeChain: Promise.resolve(), writeError: null,
       startedAt: 0, pausedAt: 0, pausedTotal: 0, timer: null,
@@ -391,7 +397,9 @@ async function startRecording(ext = null) {
     if (S.countdownOn) { publish("countdown", { until: Date.now() + 3000 }); await countdown(3); }
     if (!rec || vTrack.readyState === "ended") { if (rec) await finishRecording(); return; }
 
+    rec.tap.port.onmessage = (e) => { if (rec?.tap) rec.levels.push(e.data); };
     rec.recorder.start(1000);
+    rec.tap.port.postMessage("on");
     rec.startedAt = Date.now();
     rec.timer = setInterval(tick, 250);
     chrome.storage.local.set({ "screenrr.barHidden": false });
@@ -418,19 +426,73 @@ async function injectOverlayEverywhere() {
   } catch {}
 }
 
+// Name of the recording in progress. If the page is closed or crashes, it stays set, so next time
+// we can say "this one was interrupted, here it is".
+const ACTIVE_KEY = "screenrr.active";
+function markActive(name) { if (name) localStorage.setItem(ACTIVE_KEY, name); else localStorage.removeItem(ACTIVE_KEY); }
+const recoveredName = () => (rec ? null : localStorage.getItem(ACTIVE_KEY));
+
+// ---------------------------------------------------------------- crash-safe disk writer
+// Every chunk goes straight into the final file from a worker (sync access handle, no temp file),
+// so closing the tab or a crash never throws the recording away.
+class DiskWriter {
+  constructor(name) { this.name = name; this.seq = 0; this.waiting = new Map(); this.queue = Promise.resolve(); this.error = null; }
+  async open() {
+    try {
+      this.worker = new Worker("writer-worker.js");
+      this.worker.onmessage = (e) => { const w = this.waiting.get(e.data.id); if (w) { this.waiting.delete(e.data.id); e.data.ok ? w.res(e.data) : w.rej(new Error(e.data.error)); } };
+      this.worker.onerror = (e) => { this.error ??= new Error(e.message || "writer crashed"); };
+      await this.call({ type: "open", name: this.name });
+      this.mode = "sync";
+    } catch (e) {
+      // Fallback (older Chrome): normal writable stream
+      console.warn("Sync writer unavailable, falling back:", e);
+      this.worker?.terminate(); this.worker = null;
+      const fh = await (await navigator.storage.getDirectory()).getFileHandle(this.name, { create: true });
+      this.writable = await fh.createWritable();
+      this.mode = "stream";
+    }
+  }
+  call(msg, transfer = []) {
+    const id = ++this.seq;
+    return new Promise((res, rej) => { this.waiting.set(id, { res, rej }); this.worker.postMessage({ ...msg, id }, transfer); });
+  }
+  write(blob) {
+    this.queue = this.queue.then(async () => {
+      if (this.mode === "sync") { const buf = await blob.arrayBuffer(); await this.call({ type: "write", buf }, [buf]); }
+      else await this.writable.write(blob);
+    }).catch((err) => { this.error ??= err; });
+    return this.queue;
+  }
+  pending() { return this.waiting.size; }
+  async close() {
+    await this.queue;
+    if (this.mode === "sync") { await this.call({ type: "close" }); this.worker.terminate(); this.worker = null; }
+    else await this.writable.close();
+  }
+  async abort() {
+    try { await this.queue; } catch {}
+    try { if (this.mode === "sync") { await this.call({ type: "close" }); this.worker.terminate(); } else await this.writable.abort(); } catch {}
+    this.worker = null;
+  }
+}
+
 // A "segment" = one output file + one MediaRecorder on the same captured streams.
 // Restart throws the current segment away and opens a fresh one - no need to pick the screen again.
 async function openSegment(r) {
   r.name = `${cleanName(S.baseName)} ${stamp()}.${r.fileExt}`;
   const root = await navigator.storage.getDirectory();
-  r.fileHandle = await root.getFileHandle(r.name, { create: true });
-  r.writable = await r.fileHandle.createWritable();
-  r.bytes = 0; r.writeChain = Promise.resolve(); r.writeError = null;
+  r.writable = new DiskWriter(r.name);
+  await r.writable.open();
+  r.fileHandle = await root.getFileHandle(r.name);
+  r.bytes = 0; r.writeChain = Promise.resolve(); r.writeError = null; r.lastData = Date.now();
+  markActive(r.name);
   const recorder = new MediaRecorder(r.mixed, { mimeType: r.mime, videoBitsPerSecond: r.vbps, audioBitsPerSecond: 256000 });
   recorder.ondataavailable = (e) => {
     if (!e.data.size) return;
     r.bytes += e.data.size;
-    r.writeChain = r.writeChain.then(() => r.writable.write(e.data)).catch((err) => { r.writeError ??= err; });
+    r.lastData = Date.now();
+    r.writeChain = r.writable.write(e.data).then(() => { if (r.writable.error) r.writeError ??= r.writable.error; });
   };
   recorder.onstop = () => { if (!r.restarting) finishRecording(); };
   recorder.onerror = (e) => { status("Recorder error: " + (e.error?.message || "unknown"), "err"); stopRecording(); };
@@ -454,7 +516,9 @@ async function restartRecording() {
     $("pauseBtn").textContent = "Pause";
     if (S.countdownOn) { publish("countdown", { until: Date.now() + 3000 }); await countdown(3); }
     if (rec !== r) return;
+    r.levels.length = 0;
     r.recorder.start(1000);
+    r.tap.port.postMessage("on");
     r.startedAt = Date.now();
     publish("recording"); tick();
     status("● Recording (restarted)", "rec");
@@ -490,14 +554,23 @@ function tick() {
   $("timer").textContent = t;
   document.title = (rec.pausedAt ? "❚❚ " : "● ") + t + " · Screenrr";
   $("recInfo").dataset.size = fmtBytes(rec.bytes);
-  if (rec.writeError) { status("Disk write failed: " + rec.writeError.message, "err"); stopRecording(); }
+  if (rec.writeError) { status("Disk write failed: " + rec.writeError.message, "err"); stopRecording(); return; }
+  // Watchdog: while recording, data must keep arriving every second
+  if (rec.recorder?.state === "recording") {
+    const quiet = Date.now() - (rec.lastData || rec.startedAt);
+    if (quiet > 6000) { try { rec.recorder.requestData(); } catch {} }
+    if (quiet > 20000 && !rec.warnedStall) {
+      rec.warnedStall = true;
+      status("Recording seems stuck - press Stop to keep what is recorded so far.", "err");
+    } else if (quiet < 3000 && rec.warnedStall) { rec.warnedStall = false; status("● Recording", "rec"); }
+  }
 }
 
 function togglePause() {
   if (!rec) return;
   const r = rec.recorder;
-  if (r.state === "recording") { r.pause(); rec.pausedAt = Date.now(); $("pauseBtn").textContent = "Resume"; status("Paused"); publish("paused"); }
-  else if (r.state === "paused") { r.resume(); rec.pausedTotal += Date.now() - rec.pausedAt; rec.pausedAt = 0; $("pauseBtn").textContent = "Pause"; status("● Recording", "rec"); publish("recording"); }
+  if (r.state === "recording") { r.pause(); rec.tap?.port.postMessage("off"); rec.pausedAt = Date.now(); $("pauseBtn").textContent = "Resume"; status("Paused"); publish("paused"); }
+  else if (r.state === "paused") { r.resume(); rec.tap?.port.postMessage("on"); rec.pausedTotal += Date.now() - rec.pausedAt; rec.pausedAt = 0; $("pauseBtn").textContent = "Pause"; status("● Recording", "rec"); publish("recording"); }
   tick();
 }
 
@@ -512,7 +585,8 @@ function releaseCapture(r) {
   publish("idle");
   document.title = "Screenrr - Clear Screen Recorder";
   r.display.getTracks().forEach((t) => t.stop());
-  try { micOut.disconnect(r.dest); } catch {}
+  try { micOut.disconnect(r.mix); } catch {}
+  try { r.tap.port.postMessage("off"); r.tap.port.onmessage = null; } catch {}
   r.sysNodes.forEach((n) => { try { n.disconnect(); } catch {} });
   $("preview").srcObject = null;
   $("empty").textContent = "Your recording preview appears here";
@@ -523,6 +597,7 @@ async function abortRecording() {
   releaseCapture(r);
   try { await r.writable.abort(); } catch {}
   try { await (await navigator.storage.getDirectory()).removeEntry(r.name); } catch {}
+  markActive(null);
 }
 
 let finishing = false;
@@ -535,6 +610,8 @@ async function finishRecording() {
     status("Finishing file...");
     await r.writeChain;
     await r.writable.close();
+    markActive(null);
+    try { await kvSet("levels:" + r.name, Float32Array.from(r.levels)); } catch {}
     rec = null;
     setRecordingUI(false);
     if (r.writeError) throw r.writeError;
@@ -579,7 +656,7 @@ function setRecordingUI(on) {
 const SAVED_KEY = "screenrr.saved";
 const savedSet = () => new Set(safeJSONArr(localStorage.getItem(SAVED_KEY)));
 function safeJSONArr(t) { try { const v = JSON.parse(t); return Array.isArray(v) ? v : []; } catch { return []; } }
-function markSaved(name) { const s = savedSet(); s.add(name); localStorage.setItem(SAVED_KEY, JSON.stringify([...s])); }
+function markSaved(name) { const s = savedSet(); s.add(name); localStorage.setItem(SAVED_KEY, JSON.stringify([...s])); if (!rec && localStorage.getItem(ACTIVE_KEY) === name) markActive(null); }
 
 async function cleanupSaved() {
   const root = await navigator.storage.getDirectory();
@@ -595,8 +672,9 @@ async function cleanupSaved() {
 async function editRecording(name, file) {
   if (!file) file = await (await (await navigator.storage.getDirectory()).getFileHandle(name)).getFile();
   status("Edit your video, or save it as it is");
+  const levels = await kvGet("levels:" + name).catch(() => null);
   await openEditor({
-    file, name, pickFormat, bitrate: (w, h, fps) => videoBitrate(w, h, fps),
+    file, name, levels, pickFormat, bitrate: (w, h, fps) => videoBitrate(w, h, fps),
     onSaveOriginal: () => saveRecording(name, false),
     onExported: async (newName, keepOriginal) => {
       if (!keepOriginal) markSaved(name);
@@ -718,12 +796,18 @@ async function renderPending() {
   let count = 0;
   for await (const [name, handle] of root.entries()) {
     if (handle.kind !== "file" || name.endsWith(".crswap") || saved.has(name) || (rec && rec.name === name)) continue;
-    const file = await handle.getFile();
+    let file;
+    try { file = await handle.getFile(); } catch { continue; } // still being written
     if (file.size === 0) { try { await root.removeEntry(name); } catch {} continue; }
     count++;
     const li = document.createElement("li");
     li.innerHTML = `<span class="name"></span><span class="size">${fmtBytes(file.size)}</span>`;
     li.querySelector(".name").textContent = name;
+    if (name === recoveredName()) {
+      const tag = document.createElement("span"); tag.className = "tag"; tag.textContent = "recovered";
+      tag.title = "This recording was interrupted (tab closed or Chrome crashed). Everything up to that moment is here.";
+      li.querySelector(".name").after(tag);
+    }
     const btn = (label, fn) => { const b = document.createElement("button"); b.textContent = label; b.onclick = fn; li.append(b); return b; };
     btn("Play", () => { showPlayback(file); $("preview").dataset.name = name; $("preview").play(); });
     btn("✂ Edit", () => editRecording(name, file));
@@ -738,7 +822,10 @@ async function renderPending() {
 // ---------------------------------------------------------------- misc
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
-window.addEventListener("beforeunload", (e) => { if (rec) { e.preventDefault(); e.returnValue = ""; } });
+// Ask before closing this tab while recording or editing (Chrome shows its own "Leave site?" box)
+window.addEventListener("beforeunload", (e) => {
+  if (rec || !$("editor").hidden) { e.preventDefault(); e.returnValue = ""; }
+});
 document.addEventListener("click", () => ctx?.resume(), { capture: true });
 
 // ---------------------------------------------------------------- init
@@ -754,7 +841,7 @@ async function init() {
   bindSeg("sourceSeg", "source");
   bindCheck("sysAudio", "sysAudio", () => ($("sysVolRow").style.display = S.sysAudio ? "flex" : "none"));
   $("sysVolRow").style.display = S.sysAudio ? "flex" : "none";
-  bindRange("sysVol", "sysVol", (v) => v + "%", () => rec?.sysNodes[1]?.gain.setTargetAtTime(S.sysVol / 100, ctx.currentTime, 0.05));
+  bindRange("sysVol", "sysVol", (v) => v + "%", () => rec?.sysGain?.gain.setTargetAtTime(S.sysVol / 100, ctx.currentTime, 0.05));
   const paintVideo = () => {
     const q = $("quality").selectedOptions[0].textContent.replace(/ \(.*\)/, "");
     $("videoSummary").textContent = `${q} · ${S.fps} fps · ${S.format.toUpperCase()}${S.bitrate === "ultra" ? " · Ultra" : ""}`;
@@ -802,6 +889,12 @@ async function init() {
   meterLoop();
 
   await cleanupSaved().catch(() => {});
+  const lost = recoveredName();
+  if (lost) {
+    const exists = await (await navigator.storage.getDirectory()).getFileHandle(lost).then(() => true, () => false);
+    if (exists) setTimeout(() => status(`Your last recording was interrupted - it was saved up to that moment. Find it under "Not saved yet" (recovered).`, "ok"), 3000);
+    else markActive(null);
+  }
   await renderPending().catch((e) => console.error(e));
 
   try {
